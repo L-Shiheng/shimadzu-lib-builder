@@ -38,6 +38,7 @@ from core.public_db import (
     build_mzcloud_url,
     fetch_pubchem_metadata,
     fetch_reference_spectra_combined,
+    load_bundled_msp_folder,
     parse_msp_bytes,
 )
 from core.shimadzu_export import (
@@ -90,15 +91,23 @@ def cached_public_ms2(
     polarity: str,
     use_massbank: bool,
     use_mona: bool,
-) -> List[ReferenceSpectrum]:
-    return fetch_reference_spectra_combined(
+) -> Tuple[List[ReferenceSpectrum], List[str]]:
+    diag: List[str] = []
+    sps = fetch_reference_spectra_combined(
         inchikey=inchikey,
         en_name=en_name,
         polarity=polarity,
         local_msp=None,
         use_massbank=use_massbank,
         use_mona=use_mona,
+        diagnostics=diag,
     )
+    return sps, diag
+
+
+@st.cache_data(show_spinner=False)
+def cached_bundled_msp(data_dir: str) -> Tuple[List[ReferenceSpectrum], List[str]]:
+    return load_bundled_msp_folder(data_dir)
 
 
 def init_state() -> None:
@@ -123,6 +132,15 @@ def init_state() -> None:
 
     if st.session_state["master_df"] is None and os.path.exists(DEFAULT_MASTER_PATH):
         st.session_state["master_df"] = load_master_table(DEFAULT_MASTER_PATH)
+
+    if "bundled_msp_loaded" not in st.session_state:
+        data_dir = os.path.dirname(DEFAULT_MASTER_PATH)
+        b_sps, b_names = cached_bundled_msp(data_dir)
+        st.session_state["bundled_msp"] = b_sps
+        st.session_state["bundled_msp_names"] = b_names
+        if b_sps and not st.session_state["local_msp"]:
+            st.session_state["local_msp"] = list(b_sps)
+        st.session_state["bundled_msp_loaded"] = True
 
 
 def build_cleaning_config_from_sidebar() -> CleaningConfig:
@@ -442,14 +460,19 @@ def main() -> None:
             elif st.session_state["master_df"] is not None:
                 st.info(f"当前使用内置标准化总表：{len(st.session_state['master_df'])} 条暴露组标准品")
 
-            msp_upload = st.file_uploader(
-                "（可选）上传本地 .msp 参考谱库（离线秒匹配，优先级高于线上库）",
+            msp_uploads = st.file_uploader(
+                "（可选）上传本地 .msp 参考谱库（支持多选，如 MoNA 导出的 HMDB.msp / MassBank.msp，离线秒匹配）",
                 type=["msp"],
+                accept_multiple_files=True,
             )
-            if msp_upload is not None:
-                local_sp = cached_parse_msp(msp_upload.getvalue())
-                st.session_state["local_msp"] = local_sp
-                st.success(f"已加载本地 MSP 谱库：{len(local_sp)} 张参考谱图")
+            if msp_uploads:
+                merged_sp = list(st.session_state.get("bundled_msp", []))
+                for mf_up in msp_uploads:
+                    merged_sp.extend(cached_parse_msp(mf_up.getvalue()))
+                st.session_state["local_msp"] = merged_sp
+                st.success(f"已加载本地/内置 MSP 谱库：共 {len(merged_sp)} 张参考谱图")
+            elif st.session_state.get("bundled_msp_names"):
+                st.info("已自动加载仓库内置 MSP：" + "、".join(st.session_state["bundled_msp_names"]))
 
         st.divider()
         col_btn1, col_btn2, col_btn3 = st.columns([1.2, 1.3, 1.2])
@@ -512,6 +535,10 @@ def main() -> None:
 
             hit_pubchem = 0
             hit_ms2 = 0
+            hit_mb = 0
+            hit_mona = 0
+            hit_local = 0
+            all_diag: List[str] = []
             for idx, t in enumerate(targets):
                 prog.progress((idx + 0.2) / max(len(targets), 1), text=f"[{idx+1}/{len(targets)}] 正在检索 {t.cn_name or t.raw_method_name} ...")
                 query_name = t.en_name or t.cn_name
@@ -549,13 +576,15 @@ def main() -> None:
                             t.notes = (t.notes + " | " if t.notes else "") + pc.status_msg
 
                 # Fetch MS/MS reference spectra
-                online_refs = cached_public_ms2(
+                online_refs, diag_msgs = cached_public_ms2(
                     inchikey=t.inchikey,
                     en_name=t.en_name,
                     polarity=t.polarity,
                     use_massbank=opts["use_massbank"],
                     use_mona=opts["use_mona"],
                 )
+                if diag_msgs:
+                    all_diag.extend(diag_msgs)
                 local_refs = (
                     fetch_reference_spectra_combined(
                         inchikey=t.inchikey,
@@ -573,6 +602,12 @@ def main() -> None:
                 st.session_state["ref_spectra_by_target"][idx] = all_refs
                 if all_refs:
                     hit_ms2 += 1
+                    if any(r.source == "MassBank" for r in all_refs):
+                        hit_mb += 1
+                    if any("MoNA" in r.source for r in all_refs):
+                        hit_mona += 1
+                    if any("MSP" in r.source for r in all_refs):
+                        hit_local += 1
 
                 # Re-score candidate peaks with newly fetched reference spectra
                 cands = st.session_state["candidates_by_target"].get(idx, [])
@@ -611,7 +646,11 @@ def main() -> None:
                             break
 
             prog.empty()
-            st.success(f"联网检索完成！PubChem 校验补全 {hit_pubchem} 条，成功获取公库 MS/MS 标准谱 {hit_ms2}/{len(targets)} 条。")
+            st.success(f"联网检索完成！PubChem 校验补全 {hit_pubchem} 条，成功获取公库 MS/MS 标准谱 {hit_ms2}/{len(targets)} 条 "
+                       f"（其中 MassBank 命中 {hit_mb} 条、MoNA 命中 {hit_mona} 条、本地/内置 MSP 命中 {hit_local} 条）。")
+            if all_diag:
+                uniq_diag = sorted(set(all_diag))[:6]
+                st.warning("部分接口返回提示：" + " ; ".join(uniq_diag))
 
         if auto_confirm_btn and st.session_state["data_ready"]:
             cnt = 0
@@ -767,7 +806,7 @@ def main() -> None:
                                     t.smiles = t.smiles or pc.smiles
                                     t.inchi = t.inchi or pc.inchi
                                     t.inchikey = t.inchikey or pc.inchikey
-                            online_refs = cached_public_ms2(
+                            online_refs, _ = cached_public_ms2(
                                 t.inchikey, t.en_name, t.polarity, opts["use_massbank"], opts["use_mona"]
                             )
                             local_msp = st.session_state.get("local_msp", [])
