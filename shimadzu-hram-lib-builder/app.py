@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -86,19 +87,40 @@ def cached_parse_msp(msp_bytes: bytes) -> List[ReferenceSpectrum]:
     return parse_msp_bytes(msp_bytes)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
-def cached_pubchem(en_name: str, expected_mass: Optional[float]):
-    return fetch_pubchem_metadata(en_name, expected_exact_mass=expected_mass)
+def cached_pubchem(en_name: str, expected_mass: Optional[float], force_refresh: bool = False):
+    """Fetch PubChem metadata; only cache successful non-transient hits so 503/timeout failures are ALWAYS retried."""
+    cache = st.session_state.setdefault("pubchem_ok_cache", {})
+    key = (str(en_name or "").strip().lower(), round(expected_mass, 3) if expected_mass is not None else None)
+    if not force_refresh and key in cache:
+        return cache[key]
+    pc = fetch_pubchem_metadata(en_name, expected_exact_mass=expected_mass)
+    # Only cache when CID succeeded AND no transient CAS failure occurred
+    if pc.cid is not None and not pc.transient_error:
+        cache[key] = pc
+    return pc
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
 def cached_public_ms2(
     inchikey: str,
     en_name: str,
     polarity: str,
     use_massbank: bool,
     use_mona: bool,
+    skip_mona_if_massbank_hit: bool = True,
+    force_refresh: bool = False,
 ) -> Tuple[List[ReferenceSpectrum], List[str]]:
+    """Fetch online MS2 spectra; only cache non-empty results so timeouts/503 never poison cache."""
+    cache = st.session_state.setdefault("ms2_ok_cache", {})
+    key = (
+        str(inchikey or "").strip().upper(),
+        str(en_name or "").strip().lower(),
+        polarity,
+        use_massbank,
+        use_mona,
+        skip_mona_if_massbank_hit,
+    )
+    if not force_refresh and key in cache:
+        return cache[key], []
     diag: List[str] = []
     sps = fetch_reference_spectra_combined(
         inchikey=inchikey,
@@ -107,8 +129,11 @@ def cached_public_ms2(
         local_msp=None,
         use_massbank=use_massbank,
         use_mona=use_mona,
+        skip_mona_if_massbank_hit=skip_mona_if_massbank_hit,
         diagnostics=diag,
     )
+    if sps:
+        cache[key] = sps
     return sps, diag
 
 
@@ -139,6 +164,8 @@ def init_state() -> None:
         "master_mol_msg": "",
         "inc_mol_zip_bytes": None,
         "inc_mol_msg": "",
+        "pubchem_ok_cache": {},
+        "ms2_ok_cache": {},
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -380,6 +407,11 @@ def render_sidebar() -> Dict:
     with st.sidebar.expander("🌐 公共数据库与检索源", expanded=False):
         use_massbank = st.checkbox("启用 MassBank Europe API (主库)", value=True)
         use_mona = st.checkbox("启用 MoNA REST API (补充库)", value=True)
+        skip_mona_on_mb = st.checkbox(
+            "MassBank 命中后跳过 MoNA（推荐，提速 5 倍）",
+            value=True,
+            help="仅当 MassBank 未查到谱图时再请求 MoNA，可大幅缩短等待时间并减少 MoNA 超时。",
+        )
         auto_pubchem = st.checkbox("检索时自动用 PubChem 补全 CAS/SMILES/InChI", value=True)
 
     with st.sidebar.expander("📋 岛津库导出全局元数据预设", expanded=False):
@@ -407,6 +439,7 @@ def render_sidebar() -> Dict:
     return {
         "use_massbank": use_massbank,
         "use_mona": use_mona,
+        "skip_mona_on_mb": skip_mona_on_mb,
         "auto_pubchem": auto_pubchem,
         "name_style": name_style,
         "ionization": ionization,
@@ -551,20 +584,23 @@ def main() -> None:
         if run_db_batch and st.session_state["data_ready"]:
             st.session_state["parse_success_msg"] = ""
             targets: List[TargetEvent] = st.session_state["targets"]
-            prog = st.progress(0.0, text="开始联网检索 PubChem 与 MassBank/MoNA...")
+            prog = st.progress(0.0, text="阶段 1/2：正在通过 PubChem 补全 CAS / SMILES / InChIKey（带限流与自动重试）...")
             local_msp = st.session_state.get("local_msp", [])
             master_df = st.session_state.get("master_df")
 
             hit_pubchem = 0
+            fail_pubchem_names: List[str] = []
             hit_ms2 = 0
             hit_mb = 0
             hit_mona = 0
             hit_local = 0
             all_diag: List[str] = []
-            for idx, t in enumerate(targets):
-                prog.progress((idx + 0.2) / max(len(targets), 1), text=f"[{idx+1}/{len(targets)}] 正在检索 {t.cn_name or t.raw_method_name} ...")
-                query_name = t.en_name or t.cn_name
+            n_tot = max(len(targets), 1)
 
+            # Stage 1: PubChem enrichment (gentle rate-limited + 3x retry + never cache errors)
+            for idx, t in enumerate(targets):
+                prog.progress((idx + 0.5) / (n_tot * 2), text=f"[阶段 1/2 | {idx+1}/{n_tot}] PubChem 补全 {t.cn_name or t.raw_method_name} ...")
+                query_name = t.en_name or t.cn_name
                 if opts["auto_pubchem"] and query_name and (not t.cas or not t.inchikey or not t.smiles):
                     pc = cached_pubchem(query_name, t.exact_mass)
                     if pc.cid is not None:
@@ -582,7 +618,6 @@ def main() -> None:
                                 t.formula = pc.formula
                                 t.exact_mass = calc_exact_mass(pc.formula)
                                 t.theoretical_precursor_mz = calc_precursor_mz(pc.formula, t.adduct)
-                            # Sync back into in-memory master_df so user can download enriched master table!
                             if master_df is not None and t.compound_id:
                                 mask = master_df["化合物ID"] == t.compound_id
                                 if mask.any():
@@ -594,19 +629,63 @@ def main() -> None:
                                         master_df.loc[mask, "InChI"] = t.inchi
                                     if t.inchikey:
                                         master_df.loc[mask, "InChIKey"] = t.inchikey
+                            if not t.cas:
+                                fail_pubchem_names.append(f"{t.cn_name or t.en_name}(无CAS)")
                         else:
                             t.notes = (t.notes + " | " if t.notes else "") + pc.status_msg
+                            fail_pubchem_names.append(f"{t.cn_name or t.en_name}(质量校验未通过)")
+                    else:
+                        fail_pubchem_names.append(f"{t.cn_name or t.en_name}({pc.status_msg})")
+                        all_diag.append(f"PubChem: {pc.status_msg}")
 
-                # Fetch MS/MS reference spectra
-                online_refs, diag_msgs = cached_public_ms2(
-                    inchikey=t.inchikey,
-                    en_name=t.en_name,
-                    polarity=t.polarity,
+            # Stage 2: Concurrent MS/MS reference retrieval (4 workers, skips MoNA when MassBank hits)
+            ms2_cache = st.session_state.setdefault("ms2_ok_cache", {})
+            skip_mona_flag = bool(opts.get("skip_mona_on_mb", True))
+
+            def _fetch_one_ms2(idx_t: int):
+                t_obj = targets[idx_t]
+                cache_k = (
+                    str(t_obj.inchikey or "").strip().upper(),
+                    str(t_obj.en_name or "").strip().lower(),
+                    t_obj.polarity,
+                    opts["use_massbank"],
+                    opts["use_mona"],
+                    skip_mona_flag,
+                )
+                if cache_k in ms2_cache:
+                    return idx_t, ms2_cache[cache_k], [], cache_k
+                d_msgs: List[str] = []
+                sps = fetch_reference_spectra_combined(
+                    inchikey=t_obj.inchikey,
+                    en_name=t_obj.en_name,
+                    polarity=t_obj.polarity,
+                    local_msp=None,
                     use_massbank=opts["use_massbank"],
                     use_mona=opts["use_mona"],
+                    skip_mona_if_massbank_hit=skip_mona_flag,
+                    diagnostics=d_msgs,
                 )
-                if diag_msgs:
-                    all_diag.extend(diag_msgs)
+                return idx_t, sps, d_msgs, cache_k
+
+            online_results_map: Dict[int, List[ReferenceSpectrum]] = {}
+            done_ms2 = 0
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_fetch_one_ms2, i) for i in range(len(targets))]
+                for fut in as_completed(futs):
+                    idx_r, sps_r, d_r, ck_r = fut.result()
+                    if sps_r:
+                        ms2_cache[ck_r] = sps_r
+                    online_results_map[idx_r] = sps_r
+                    if d_r:
+                        all_diag.extend(d_r)
+                    done_ms2 += 1
+                    prog.progress(
+                        0.5 + 0.5 * (done_ms2 / n_tot),
+                        text=f"[阶段 2/2 | {done_ms2}/{n_tot}] 并发拉取公库 MS/MS 标准谱...",
+                    )
+
+            for idx, t in enumerate(targets):
+                online_refs = online_results_map.get(idx, [])
                 local_refs = (
                     fetch_reference_spectra_combined(
                         inchikey=t.inchikey,
@@ -631,7 +710,6 @@ def main() -> None:
                     if any("MSP" in r.source for r in all_refs):
                         hit_local += 1
 
-                # Re-score candidate peaks with newly fetched reference spectra
                 cands = st.session_state["candidates_by_target"].get(idx, [])
                 scored = score_candidate_peaks(
                     candidates=cands,
@@ -670,9 +748,15 @@ def main() -> None:
             prog.empty()
             st.success(f"联网检索完成！PubChem 校验补全 {hit_pubchem} 条，成功获取公库 MS/MS 标准谱 {hit_ms2}/{len(targets)} 条 "
                        f"（其中 MassBank 命中 {hit_mb} 条、MoNA 命中 {hit_mona} 条、本地/内置 MSP 命中 {hit_local} 条）。")
+            if fail_pubchem_names:
+                st.warning(
+                    f"⚠️ 以下 {len(fail_pubchem_names)} 条未成功补全 CAS（未写入缓存，可直接再次点击重试）："
+                    + "、".join(fail_pubchem_names[:10])
+                    + (" 等" if len(fail_pubchem_names) > 10 else "")
+                )
             if all_diag:
                 uniq_diag = sorted(set(all_diag))[:6]
-                st.warning("部分接口返回提示：" + " ; ".join(uniq_diag))
+                st.info("接口诊断提示：" + " ; ".join(uniq_diag))
 
         if auto_confirm_btn and st.session_state["data_ready"]:
             cnt = 0
@@ -871,14 +955,20 @@ def main() -> None:
                     if st.button("🌐 单独刷新本条目公库", key=f"single_db_{t_idx}", use_container_width=True):
                         with st.spinner("正在查询 PubChem 与 MassBank/MoNA..."):
                             if t.en_name:
-                                pc = cached_pubchem(t.en_name, t.exact_mass)
+                                pc = cached_pubchem(t.en_name, t.exact_mass, force_refresh=True)
                                 if pc.cid and (pc.mass_verified or t.exact_mass is None):
                                     t.cas = t.cas or pc.cas
                                     t.smiles = t.smiles or pc.smiles
                                     t.inchi = t.inchi or pc.inchi
                                     t.inchikey = t.inchikey or pc.inchikey
                             online_refs, _ = cached_public_ms2(
-                                t.inchikey, t.en_name, t.polarity, opts["use_massbank"], opts["use_mona"]
+                                t.inchikey,
+                                t.en_name,
+                                t.polarity,
+                                opts["use_massbank"],
+                                opts["use_mona"],
+                                skip_mona_if_massbank_hit=bool(opts.get("skip_mona_on_mb", True)),
+                                force_refresh=True,
                             )
                             local_msp = st.session_state.get("local_msp", [])
                             local_refs = (
@@ -1464,6 +1554,64 @@ def main() -> None:
 
             if export_order == "by_ce_event":
                 export_records.sort(key=lambda r: (r.ce, r.compound_name))
+
+            missing_cas_targets = [(idx_m, tm) for idx_m, tm in eligible_targets if not (tm.cas or "").strip()]
+            if missing_cas_targets:
+                miss_preview = "、".join(tm.cn_name or tm.en_name or tm.raw_method_name for _, tm in missing_cas_targets[:8])
+                if len(missing_cas_targets) > 8:
+                    miss_preview += f" 等共 {len(missing_cas_targets)} 个"
+                st.warning(
+                    f"⚠️ **导出前检查：当前有 {len(missing_cas_targets)} 个化合物缺失 CAS 号**（{miss_preview}）。"
+                    " 通常是 PubChem 瞬时限流或尚未点击 Tab 1 联网补全所致，建议先点击下方按钮补齐后再导出 CSV。"
+                )
+                if st.button(
+                    f"🔁 一键补全这 {len(missing_cas_targets)} 个缺失的 CAS / SMILES / InChI",
+                    key="retry_missing_cas_tab4",
+                    type="secondary",
+                ):
+                    prog_r = st.progress(0.0, text="正在定向重试补全缺失的 CAS / SMILES...")
+                    fixed_n = 0
+                    still_miss: List[str] = []
+                    mdf_cur = st.session_state.get("master_df")
+                    for pos_r, (_, tm) in enumerate(missing_cas_targets):
+                        q_n = tm.en_name or tm.cn_name
+                        prog_r.progress((pos_r + 0.3) / max(len(missing_cas_targets), 1), text=f"[{pos_r+1}/{len(missing_cas_targets)}] 补全 {q_n} ...")
+                        if q_n:
+                            pc = cached_pubchem(q_n, tm.exact_mass, force_refresh=True)
+                            if pc.cid is not None and (pc.mass_verified or tm.exact_mass is None):
+                                if pc.cas:
+                                    tm.cas = pc.cas
+                                if pc.smiles and not tm.smiles:
+                                    tm.smiles = pc.smiles
+                                if pc.inchi and not tm.inchi:
+                                    tm.inchi = pc.inchi
+                                if pc.inchikey and not tm.inchikey:
+                                    tm.inchikey = pc.inchikey
+                                if mdf_cur is not None and tm.compound_id:
+                                    msk = mdf_cur["化合物ID"] == tm.compound_id
+                                    if msk.any():
+                                        if tm.cas:
+                                            mdf_cur.loc[msk, "CAS号"] = tm.cas
+                                        if tm.smiles:
+                                            mdf_cur.loc[msk, "SMILES"] = tm.smiles
+                                        if tm.inchi:
+                                            mdf_cur.loc[msk, "InChI"] = tm.inchi
+                                        if tm.inchikey:
+                                            mdf_cur.loc[msk, "InChIKey"] = tm.inchikey
+                                if tm.cas:
+                                    fixed_n += 1
+                                else:
+                                    still_miss.append(f"{q_n}(无CAS)")
+                            else:
+                                still_miss.append(f"{q_n}({pc.status_msg})")
+                        else:
+                            still_miss.append(f"{tm.raw_method_name}(无英文名)")
+                    prog_r.empty()
+                    if fixed_n > 0:
+                        st.success(f"成功补齐 {fixed_n}/{len(missing_cas_targets)} 个化合物的 CAS 号！")
+                    if still_miss:
+                        st.warning("仍未补齐：" + "、".join(still_miss[:8]))
+                    st.rerun()
 
             st.info(
                 f"当前满足导出条件的数据库记录数：**{len(export_records)} 条**（独立 CE 记录，未融合）"
