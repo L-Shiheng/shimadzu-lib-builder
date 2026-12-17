@@ -125,6 +125,7 @@ def init_state() -> None:
         "curations": {},  # idx -> dict(selected_peak_id, scan_overrides, manual_keep_map, status)
         "active_target_idx": 0,
         "data_ready": False,
+        "parse_success_msg": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -523,11 +524,19 @@ def main() -> None:
                         method_df=method_df,
                         master_df=st.session_state["master_df"],
                     )
-                st.success(
+                st.session_state["parse_success_msg"] = (
                     f"解析完成！共载入 {len(mzml_map)} 个 mzML 文件，对齐 {len(st.session_state['targets'])} 个目标事件。"
+                    " 现在可点击「🌐 一键联网补全 PubChem 并拉取公库 MS/MS」。"
                 )
+                st.rerun()
+
+        if st.session_state.get("parse_success_msg"):
+            st.success(st.session_state["parse_success_msg"])
+        elif mzml_uploads and not st.session_state["data_ready"]:
+            st.info("已检测到上传的数据文件，请先点击上方左侧「🚀 解析 mzML 并对齐方法与总表」，解析完成后右侧两个按钮将自动解锁。")
 
         if run_db_batch and st.session_state["data_ready"]:
+            st.session_state["parse_success_msg"] = ""
             targets: List[TargetEvent] = st.session_state["targets"]
             prog = st.progress(0.0, text="开始联网检索 PubChem 与 MassBank/MoNA...")
             local_msp = st.session_state.get("local_msp", [])
