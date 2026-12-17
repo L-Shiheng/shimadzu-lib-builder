@@ -9,6 +9,7 @@ import datetime
 import io
 import json
 import os
+import re
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -36,15 +37,20 @@ from core.plotting import build_mirror_plot_fig, build_multice_chromatogram_fig
 from core.public_db import (
     ReferenceSpectrum,
     build_mzcloud_url,
+    fetch_mol_block,
     fetch_pubchem_metadata,
     fetch_reference_spectra_combined,
     load_bundled_msp_folder,
+    make_safe_mol_filename,
     parse_msp_bytes,
 )
 from core.shimadzu_export import (
     ExportRecord,
+    build_library_bundle_zip,
+    build_mol_only_zip,
     build_shimadzu_csv_bytes,
     format_compound_name,
+    normalize_windows_folder,
 )
 from core.spectrum_cleaner import (
     CleanedPeakRow,
@@ -64,6 +70,7 @@ st.set_page_config(
 )
 
 DEFAULT_MASTER_PATH = os.path.join(os.path.dirname(__file__), "data", "暴露组学标准品总表_标准化版.xlsx")
+DEFAULT_MOL_FOLDER = r"D:\OneDrive - SHIMADZU\MOL"
 
 
 # ----------------------------
@@ -126,6 +133,12 @@ def init_state() -> None:
         "active_target_idx": 0,
         "data_ready": False,
         "parse_success_msg": "",
+        "mol_cache": {},  # cache_key -> {"mol_text": str, "source": str}
+        "mol_fetch_summary": "",
+        "master_mol_zip_bytes": None,
+        "master_mol_msg": "",
+        "inc_mol_zip_bytes": None,
+        "inc_mol_msg": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -707,6 +720,55 @@ def main() -> None:
                         f"⚠️ 注意：方法表共 {total_ev} 个事件，但仅有 {matched_ev} 个在当前 mzML 文件中找到匹配的前体离子通道。请核对方法表与 mzML 是否属于同一混标分法！"
                     )
 
+        # Show editable panel if any new compounds (not in Master Table) were detected
+        if st.session_state["data_ready"] and st.session_state["targets"]:
+            new_indices = [i for i, t in enumerate(st.session_state["targets"]) if not t.master_matched]
+            if new_indices:
+                with st.expander(f"🆕 检测到 {len(new_indices)} 个总表外新增化合物（可先补充英文名/分子式，再一键联网补全与追加总表）", expanded=True):
+                    st.caption("补充「英文名」（或 CAS号/分子式）并点击保存后，点击上方「🌐 一键联网补全 PubChem 并拉取公库 MS/MS」即可自动拉取 CAS、结构式与公库参考谱，并在 Tab 4 一键追加进固定总表。")
+                    new_rows = []
+                    for i in new_indices:
+                        t = st.session_state["targets"][i]
+                        new_rows.append(
+                            {
+                                "事件号": t.event_no,
+                                "原始方法表名称": t.raw_method_name,
+                                "方法前体 m/z": round(t.method_precursor_mz, 4),
+                                "英文名": t.en_name,
+                                "分子式": t.formula,
+                                "CAS号": t.cas,
+                                "分类": t.category,
+                                "默认加合离子": t.adduct,
+                            }
+                        )
+                    df_new_edit = st.data_editor(
+                        pd.DataFrame(new_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["事件号", "原始方法表名称", "方法前体 m/z"],
+                        key="new_compounds_editor",
+                    )
+                    if st.button("💾 保存新增化合物信息并重算理论质量", key="save_new_compounds_btn"):
+                        for row_pos, t_i in enumerate(new_indices):
+                            t = st.session_state["targets"][t_i]
+                            ed = df_new_edit.iloc[row_pos]
+                            t.en_name = str(ed["英文名"] or "").strip()
+                            t.formula = str(ed["分子式"] or "").strip()
+                            t.cas = str(ed["CAS号"] or "").strip()
+                            t.category = str(ed["分类"] or "").strip()
+                            t.adduct = str(ed["默认加合离子"] or t.adduct).strip()
+                            if t.formula:
+                                em = calc_exact_mass(t.formula)
+                                pmz = calc_precursor_mz(t.formula, t.adduct)
+                                t.exact_mass = em
+                                t.theoretical_precursor_mz = pmz
+                                if pmz is not None:
+                                    t.mass_error_mda = (t.method_precursor_mz - pmz) * 1000.0
+                                    t.mass_check_ok = abs(t.mass_error_mda) <= 10.0
+                                    t.notes = "新增化合物(质量校验通过)" if t.mass_check_ok else f"新增化合物(偏差 {t.mass_error_mda:+.1f} mDa)"
+                        st.success("新增化合物信息已保存！现在可点击上方「🌐 一键联网补全 PubChem 并拉取公库 MS/MS」。")
+                        st.rerun()
+
     # ==========================================================
     # TAB 2: Interactive Mirror-Plot Curation Workbench
     # ==========================================================
@@ -1096,9 +1158,9 @@ def main() -> None:
     # TAB 4: Shimadzu CSV Export & Master Table Maintenance
     # ==========================================================
     with tab_export:
-        st.subheader("📦 导出岛津高分辨数据库导入 CSV")
+        st.subheader("📦 导出岛津高分辨数据库导入 CSV（默认自动关联固定 MOL 目录）")
         if not st.session_state["data_ready"] or not st.session_state["targets"]:
-            st.info("请先完成数据解析。")
+            st.info("请先完成数据解析（如需首次初始化总表全部 180 个 .mol 文件，可直接滚动到本页最下方「📚 固定标准品总表与 MOL 库初始化」操作）。")
         else:
             ec1, ec2, ec3 = st.columns([1.4, 1.2, 1.2])
             with ec1:
@@ -1122,19 +1184,233 @@ def main() -> None:
                     format_func=lambda x: "按化合物顺序 → CE 升序" if x == "by_event_ce" else "按 CE 升序 → 化合物顺序",
                 )
 
-            # Build ExportRecord list
-            export_records: List[ExportRecord] = []
-            mzml_files: Dict[str, MzMLFileData] = st.session_state["mzml_files"]
-            # Map dominant CE -> MzMLFileData for metadata lookup
-            ce_to_mf: Dict[float, MzMLFileData] = {round(mf.dominant_ce, 2): mf for mf in mzml_files.values()}
+            # ---- Fixed Local MOL Folder Configuration ----
+            with st.container(border=True):
+                st.markdown("#### 🧬 结构式（`.mol`）固定路径关联与增量管理")
+                mc1, mc2, mc3 = st.columns([1.15, 1.65, 1.2])
+                with mc1:
+                    enable_mol = st.checkbox(
+                        "自动写入固定 .mol 路径（日常只需导 1 个 CSV）",
+                        value=True,
+                        help="开启后，无需每次重新下载 .mol，CSV 会直接填入固定目录与标准 .mol 文件名，工作站导入 CSV 时自动读取该目录。",
+                    )
+                with mc2:
+                    mol_folder_input = st.text_input(
+                        "工作站固定结构式文件夹（写入 CSV「结构式文件夹」列）",
+                        value=st.session_state.get("mol_folder_path", DEFAULT_MOL_FOLDER),
+                        disabled=not enable_mol,
+                        help="默认指向 D:\OneDrive - SHIMADZU\MOL；OneDrive 同步后所有工作站共用同一目录。",
+                    )
+                    st.session_state["mol_folder_path"] = mol_folder_input
+                with mc3:
+                    mol_name_style = st.selectbox(
+                        ".mol 文件命名规则（与初始化包保持一致）",
+                        options=["en_only", "cas_en"],
+                        format_func=lambda x: "英文名.mol (如 Sulfamerazine.mol)" if x == "en_only" else "CAS_英文名.mol (如 127-79-7_Sulfamerazine.mol)",
+                        disabled=not enable_mol,
+                    )
 
-            for idx, t in enumerate(st.session_state["targets"]):
-                cur = st.session_state["curations"][idx]
-                if cur["status"] == "skipped":
-                    continue
-                if export_scope == "confirmed_only" and cur["status"] != "confirmed":
-                    continue
+                eligible_targets: List[Tuple[int, TargetEvent]] = []
+                for idx, t in enumerate(st.session_state["targets"]):
+                    cur = st.session_state["curations"][idx]
+                    if cur["status"] == "skipped":
+                        continue
+                    if export_scope == "confirmed_only" and cur["status"] != "confirmed":
+                        continue
+                    eligible_targets.append((idx, t))
+
+                new_in_batch = [(idx, t) for idx, t in eligible_targets if not t.master_matched]
+                mol_cache: Dict[str, Dict[str, str]] = st.session_state["mol_cache"]
+
+                def _mol_cache_key(t: TargetEvent) -> str:
+                    return t.inchikey or t.en_name or t.cas or t.smiles or t.raw_method_name
+
+                def _resolve_mol_filename(t: TargetEvent) -> str:
+                    if t.mol_filename:
+                        return t.mol_filename
+                    return make_safe_mol_filename(
+                        en_name=t.en_name,
+                        cas=t.cas,
+                        compound_id=t.compound_id,
+                        event_no=t.event_no,
+                        style=mol_name_style,
+                    )
+
+                # Incremental new-compound workflow banner
+                if new_in_batch:
+                    new_names_preview = "、".join(t.raw_method_name for _, t in new_in_batch[:6])
+                    if len(new_in_batch) > 6:
+                        new_names_preview += f" 等共 {len(new_in_batch)} 个"
+                    st.warning(
+                        f"🆕 **本次批次包含 {len(new_in_batch)} 个总表外新增化合物**：{new_names_preview}。"
+                        f" 请点击下方按钮仅生成它们的 `.mol` 增量包放到 `{normalize_windows_folder(mol_folder_input)}`，并一键追加到固定总表。"
+                    )
+                    nc1, nc2, nc3 = st.columns([1.3, 1.3, 1.2])
+                    with nc1:
+                        if st.button(f"🧬 仅生成 {len(new_in_batch)} 个新增化合物的 .mol 增量包", use_container_width=True):
+                            prog = st.progress(0.0, text="正在为新增化合物生成 .mol 增量包...")
+                            inc_mols: Dict[str, str] = {}
+                            inc_fail: List[str] = []
+                            for pos_i, (_, t) in enumerate(new_in_batch):
+                                prog.progress((pos_i + 0.2) / max(len(new_in_batch), 1), text=f"获取 {t.en_name or t.raw_method_name} ...")
+                                ckey = _mol_cache_key(t)
+                                m_txt = mol_cache.get(ckey, {}).get("mol_text", "")
+                                if not m_txt:
+                                    m_txt, m_src = fetch_mol_block(
+                                        inchikey=t.inchikey,
+                                        en_name=t.en_name,
+                                        smiles=t.smiles,
+                                        cas=t.cas,
+                                        title=t.en_name or t.cas or t.raw_method_name,
+                                    )
+                                    if m_txt:
+                                        mol_cache[ckey] = {"mol_text": m_txt, "source": m_src}
+                                if m_txt:
+                                    inc_mols[_resolve_mol_filename(t)] = m_txt
+                                else:
+                                    inc_fail.append(t.raw_method_name)
+                            prog.empty()
+                            if inc_mols:
+                                st.session_state["inc_mol_zip_bytes"] = build_mol_only_zip(
+                                    inc_mols,
+                                    target_folder=mol_folder_input,
+                                    pack_title="新增化合物 .mol 增量包",
+                                )
+                                msg = f"已生成 {len(inc_mols)} 个新增 .mol 文件！"
+                                if inc_fail:
+                                    msg += f"（未获取到：{'、'.join(inc_fail)}）"
+                                st.session_state["inc_mol_msg"] = msg
+                            else:
+                                st.session_state["inc_mol_zip_bytes"] = None
+                                st.session_state["inc_mol_msg"] = "未能获取到新增化合物的 .mol，请先在 Tab 1 补充英文名或联网补全 PubChem。"
+                            st.rerun()
+                    with nc2:
+                        if st.session_state.get("inc_mol_zip_bytes"):
+                            st.download_button(
+                                label="⬇️ 下载新增化合物 .mol 增量包 (.zip)",
+                                data=st.session_state["inc_mol_zip_bytes"],
+                                file_name=f"Exposomics_MOL_New_{datetime.datetime.now().strftime('%Y%m%d')}.zip",
+                                mime="application/zip",
+                                type="primary",
+                                use_container_width=True,
+                            )
+                        else:
+                            st.caption("生成后此处出现增量包下载按钮，直接解压至固定 MOL 目录即可。")
+                    with nc3:
+                        if st.button("➕ 将新增化合物一键追加到总表", use_container_width=True):
+                            mdf = st.session_state.get("master_df")
+                            if mdf is not None:
+                                existing_ids = [
+                                    int(m.group(1))
+                                    for s in mdf["化合物ID"].astype(str)
+                                    for m in [re.search(r"(\d+)$", s)]
+                                    if m
+                                ]
+                                next_num = (max(existing_ids) + 1) if existing_ids else (len(mdf) + 1)
+                                appended_rows = []
+                                for idx_n, t in new_in_batch:
+                                    # Find selected RT if available
+                                    scored_n = st.session_state["scored_peaks_by_target"].get(idx_n, [])
+                                    cur_n = st.session_state["curations"][idx_n]
+                                    sel_sp = next((s for s in scored_n if s["peak_id"] == cur_n.get("selected_peak_id")), scored_n[0] if scored_n else None)
+                                    rt_val = round(sel_sp["apex_rt"], 3) if sel_sp else t.ref_rt
+                                    new_cid = f"EXP{next_num:03d}"
+                                    next_num += 1
+                                    t.compound_id = new_cid
+                                    t.mol_filename = _resolve_mol_filename(t)
+                                    t.master_matched = True
+                                    new_row = {col: "" for col in mdf.columns}
+                                    new_row["化合物ID"] = new_cid
+                                    new_row["原始方法表名称"] = t.raw_method_name
+                                    new_row["标准中文名"] = t.cn_name or t.raw_method_name
+                                    new_row["英文名"] = t.en_name
+                                    new_row["分类"] = t.category
+                                    if "原细分类" in new_row:
+                                        new_row["原细分类"] = t.category
+                                    if "是否内标" in new_row:
+                                        new_row["是否内标"] = "否"
+                                    new_row["极性"] = t.polarity
+                                    new_row["分子式"] = t.formula
+                                    new_row["理论单同位素分子量"] = round(t.exact_mass, 6) if t.exact_mass else pd.NA
+                                    new_row["默认加合离子"] = t.adduct
+                                    new_row["理论前体_m/z"] = round(t.theoretical_precursor_mz or t.method_precursor_mz, 6)
+                                    new_row["参考RT(min)"] = rt_val if rt_val is not None else pd.NA
+                                    new_row["CAS号"] = t.cas
+                                    new_row["SMILES"] = t.smiles
+                                    new_row["InChI"] = t.inchi
+                                    new_row["InChIKey"] = t.inchikey
+                                    new_row["结构式文件名"] = t.mol_filename
+                                    if "校验状态" in new_row:
+                                        new_row["校验状态"] = "本次新增"
+                                    if "修订与核查备注" in new_row:
+                                        new_row["修订与核查备注"] = f"由工作台于 {datetime.datetime.now().strftime('%Y-%m-%d')} 自动追加"
+                                    appended_rows.append(new_row)
+                                if appended_rows:
+                                    st.session_state["master_df"] = pd.concat(
+                                        [mdf, pd.DataFrame(appended_rows)], ignore_index=True
+                                    )
+                                    st.success(f"已将 {len(appended_rows)} 个新增化合物追加到总表（总计 {len(st.session_state['master_df'])} 条）！请滚动到页面最下方点击「💾 下载最新版标准化总表 (.xlsx)」替换仓库文件。")
+                                    st.rerun()
+                    if st.session_state.get("inc_mol_msg"):
+                        st.info(st.session_state["inc_mol_msg"])
+                elif enable_mol:
+                    st.success(
+                        f"✅ 本次全部 {len(eligible_targets)} 个化合物均已收录在固定总表中：导出 CSV 将自动写入 `{normalize_windows_folder(mol_folder_input)}` 路径，"
+                        "**日常无需再单独下载 `.mol` 文件**（如尚未初始化本地目录，请在页面最下方一次性生成全套 180 个 `.mol` 解压到该目录即可）。"
+                    )
+
+                # Optional: still allow generating .mol bundle for just the current batch on demand
+                with st.expander("（可选）仍需单独生成当前批次的 .mol + CSV 打包 ZIP？点此展开", expanded=False):
+                    ready_mol_cnt = sum(
+                        1 for _, t in eligible_targets if mol_cache.get(_mol_cache_key(t), {}).get("mol_text")
+                    )
+                    if st.button(
+                        f"🧬 获取当前批次 {len(eligible_targets)} 个化合物的 .mol（当前缓存 {ready_mol_cnt} 个）",
+                        disabled=(not enable_mol or len(eligible_targets) == 0),
+                    ):
+                        prog = st.progress(0.0, text="正在获取当前批次 .mol 文件...")
+                        seen_keys = set()
+                        ok_n = 0
+                        for pos_i, (_, t) in enumerate(eligible_targets):
+                            ckey = _mol_cache_key(t)
+                            prog.progress((pos_i + 0.2) / max(len(eligible_targets), 1), text=f"[{pos_i+1}/{len(eligible_targets)}] {t.en_name or t.cn_name}")
+                            if ckey in seen_keys or mol_cache.get(ckey, {}).get("mol_text"):
+                                seen_keys.add(ckey)
+                                if mol_cache.get(ckey, {}).get("mol_text"):
+                                    ok_n += 1
+                                continue
+                            seen_keys.add(ckey)
+                            mol_txt, mol_src = fetch_mol_block(
+                                inchikey=t.inchikey,
+                                en_name=t.en_name,
+                                smiles=t.smiles,
+                                cas=t.cas,
+                                title=t.en_name or t.cas or t.compound_id,
+                            )
+                            if mol_txt:
+                                mol_cache[ckey] = {"mol_text": mol_txt, "source": mol_src}
+                                ok_n += 1
+                        prog.empty()
+                        st.session_state["mol_fetch_summary"] = f"当前批次已缓存 {ok_n}/{len(eligible_targets)} 个 .mol 文件。"
+                        st.rerun()
+                    if st.session_state.get("mol_fetch_summary"):
+                        st.info(st.session_state["mol_fetch_summary"])
+
+            # Build ExportRecord list (Fixed local folder mode ALWAYS writes structure_folder + deterministic filename!)
+            export_records: List[ExportRecord] = []
+            mol_files_for_zip: Dict[str, str] = {}
+            mzml_files: Dict[str, MzMLFileData] = st.session_state["mzml_files"]
+            ce_to_mf: Dict[float, MzMLFileData] = {round(mf.dominant_ce, 2): mf for mf in mzml_files.values()}
+            norm_mol_folder = normalize_windows_folder(mol_folder_input) if enable_mol else ""
+
+            for idx, t in eligible_targets:
                 ce_traces = st.session_state["ce_traces_by_target"].get(idx, {})
+                mol_fname = _resolve_mol_filename(t) if enable_mol else ""
+                ckey = _mol_cache_key(t)
+                mol_text = mol_cache.get(ckey, {}).get("mol_text", "") if enable_mol else ""
+                if enable_mol and mol_text and mol_fname:
+                    mol_files_for_zip[mol_fname] = mol_text
+
                 for ce in sorted(ce_traces.keys()):
                     rows, _, scan = get_cleaned_rows_for_target_ce(idx, ce, cfg)
                     kept_peaks = [(r.output_mz, r.norm_intensity_1e7) for r in rows if r.keep and r.norm_intensity_1e7 > 0]
@@ -1181,48 +1457,78 @@ def main() -> None:
                             cid_gas_type=opts["cid_gas_type"],
                             data_desc="",
                             peaks=kept_peaks,
+                            structure_folder=norm_mol_folder if mol_fname else "",
+                            structure_filename=mol_fname,
                         )
                     )
 
             if export_order == "by_ce_event":
                 export_records.sort(key=lambda r: (r.ce, r.compound_name))
 
-            st.info(f"当前满足导出条件的数据库记录数：**{len(export_records)} 条**（独立 CE 记录，未融合）")
+            st.info(
+                f"当前满足导出条件的数据库记录数：**{len(export_records)} 条**（独立 CE 记录，未融合）"
+                + (f" | 结构式目录：`{norm_mol_folder}`" if enable_mol else "")
+            )
 
             if export_records:
+                ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+                csv_bundle: Dict[str, bytes] = {}
                 if export_mode == "merged_csv":
-                    csv_bytes = build_shimadzu_csv_bytes(
+                    csv_name = f"shimadzu_hram_library_{ts_str}.csv"
+                    csv_bundle[csv_name] = build_shimadzu_csv_bytes(
                         export_records,
                         include_smiles_inchi=opts["include_smiles"],
                         trailing_comma=opts["trailing_comma"],
                     )
-                    st.download_button(
-                        label=f"⬇️ 下载岛津高分辨库总 CSV（共 {len(export_records)} 条）",
-                        data=csv_bytes,
-                        file_name=f"shimadzu_hram_library_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-                        mime="text/csv",
-                        type="primary",
-                    )
                 else:
-                    ces_present = sorted({r.ce for r in export_records})
-                    dl_cols = st.columns(min(len(ces_present), 4))
-                    for i, ce_val in enumerate(ces_present):
+                    for ce_val in sorted({r.ce for r in export_records}):
                         sub_recs = [r for r in export_records if r.ce == ce_val]
-                        sub_bytes = build_shimadzu_csv_bytes(
+                        csv_bundle[f"shimadzu_hram_CE{ce_val:g}_{ts_str}.csv"] = build_shimadzu_csv_bytes(
                             sub_recs,
                             include_smiles_inchi=opts["include_smiles"],
                             trailing_comma=opts["trailing_comma"],
                         )
+
+                dl_bar1, dl_bar2 = st.columns([1.4, 1.4])
+                with dl_bar1:
+                    if export_mode == "merged_csv":
+                        only_name, only_bytes = next(iter(csv_bundle.items()))
+                        st.download_button(
+                            label=f"⬇️ 直接下载岛津高分辨库总 CSV（共 {len(export_records)} 条，已关联固定 MOL 目录）",
+                            data=only_bytes,
+                            file_name=only_name,
+                            mime="text/csv",
+                            type="primary",
+                            use_container_width=True,
+                        )
+                with dl_bar2:
+                    if enable_mol and mol_files_for_zip:
+                        zip_bytes = build_library_bundle_zip(
+                            csv_files=csv_bundle,
+                            mol_files=mol_files_for_zip,
+                            structure_folder_configured=norm_mol_folder,
+                        )
+                        st.download_button(
+                            label=f"📦 打包下载：CSV + 本批次 {len(mol_files_for_zip)} 个 .mol (.zip)",
+                            data=zip_bytes,
+                            file_name=f"shimadzu_hram_bundle_{ts_str}.zip",
+                            mime="application/zip",
+                            use_container_width=True,
+                        )
+
+                if export_mode == "per_ce_csv":
+                    dl_cols = st.columns(min(len(csv_bundle), 4))
+                    for i, (fn, fbytes) in enumerate(csv_bundle.items()):
                         with dl_cols[i % len(dl_cols)]:
                             st.download_button(
-                                label=f"⬇️ 下载 CE{ce_val:g} CSV ({len(sub_recs)}条)",
-                                data=sub_bytes,
-                                file_name=f"shimadzu_hram_CE{ce_val:g}_{datetime.datetime.now().strftime('%Y%m%d')}.csv",
+                                label=f"⬇️ 下载 {fn}",
+                                data=fbytes,
+                                file_name=fn,
                                 mime="text/csv",
                                 use_container_width=True,
                             )
 
-                # Preview exported table (first 15 metadata columns)
+                # Preview exported table
                 prev_rows = [
                     {
                         "#": i + 1,
@@ -1230,6 +1536,8 @@ def main() -> None:
                         "化合物名称": r.compound_name,
                         "理论分子量": f"{r.exact_mass:.6f}" if r.exact_mass else "",
                         "分子式": r.formula,
+                        "结构式 (.mol)": r.structure_filename or "—",
+                        "结构式文件夹": r.structure_folder or "—",
                         "保留时间": f"{r.rt_min:.3f}",
                         "前体离子": r.adduct,
                         "前体 m/z": f"{r.precursor_mz:.6f}",
@@ -1243,16 +1551,32 @@ def main() -> None:
                 st.dataframe(pd.DataFrame(prev_rows), use_container_width=True, hide_index=True)
 
         st.divider()
-        st.subheader("📚 固定标准品总表维护（一键补全 180 条 CAS / SMILES / InChI / InChIKey）")
+        st.subheader("📚 固定标准品总表与本地 MOL 库初始化（一次性操作）")
         master_df = st.session_state.get("master_df")
         if master_df is not None:
+            if "结构式文件名" not in master_df.columns:
+                master_df["结构式文件名"] = ""
+            # Populate deterministic 结构式文件名 for any empty rows in master_df
+            for idx_m, row_m in master_df.iterrows():
+                if not str(row_m.get("结构式文件名", "")).strip():
+                    master_df.at[idx_m, "结构式文件名"] = make_safe_mol_filename(
+                        en_name=str(row_m.get("英文名", "")).strip(),
+                        cas=str(row_m.get("CAS号", "")).strip(),
+                        compound_id=str(row_m.get("化合物ID", "")).strip(),
+                        style="en_only",
+                    )
+
             missing_cas = int((master_df["CAS号"].astype(str).str.strip() == "").sum())
             missing_ik = int((master_df["InChIKey"].astype(str).str.strip() == "").sum())
-            st.caption(f"当前总表共 {len(master_df)} 条 | 缺失 CAS：{missing_cas} 条 | 缺失 InChIKey：{missing_ik} 条")
+            init_mol_folder = st.session_state.get("mol_folder_path", DEFAULT_MOL_FOLDER)
+            st.caption(
+                f"当前总表共 **{len(master_df)}** 条 | 缺失 CAS：{missing_cas} 条 | 缺失 InChIKey：{missing_ik} 条 | "
+                f"默认固定结构式目录：`{normalize_windows_folder(init_mol_folder)}`"
+            )
 
-            mc_1, mc_2 = st.columns([1.2, 1.2])
+            mc_1, mc_2, mc_3 = st.columns([1.2, 1.3, 1.1])
             with mc_1:
-                if st.button("🔍 批量联网补全总表所有缺失的 CAS / 结构信息（约需 1-2 分钟）", use_container_width=True):
+                if st.button("🔍 ① 批量补全总表 CAS / SMILES / InChIKey", use_container_width=True):
                     prog = st.progress(0.0, text="正在通过 PubChem 批量补全总表...")
                     ok_cnt = 0
                     for idx_m, row_m in master_df.iterrows():
@@ -1278,17 +1602,79 @@ def main() -> None:
                     st.success(f"总表补全完成！本次通过精确质量核验并成功补齐 {ok_cnt} 条记录，请点击右侧下载保存新版总表。")
 
             with mc_2:
+                if st.button(f"🧬 ② 一次性生成总表全部 {len(master_df)} 种 .mol 大包（约需 1-2 分钟）", use_container_width=True):
+                    prog = st.progress(0.0, text="正在批量生成总表全部 .mol 二维结构式文件...")
+                    mol_cache_all: Dict[str, Dict[str, str]] = st.session_state["mol_cache"]
+                    all_mols: Dict[str, str] = {}
+                    failed_list: List[str] = []
+                    for idx_m, row_m in master_df.iterrows():
+                        en = str(row_m.get("英文名", "")).strip()
+                        cas_v = str(row_m.get("CAS号", "")).strip()
+                        ik_v = str(row_m.get("InChIKey", "")).strip()
+                        sm_v = str(row_m.get("SMILES", "")).strip()
+                        cid_v = str(row_m.get("化合物ID", "")).strip()
+                        raw_v = str(row_m.get("原始方法表名称", "")).strip()
+                        mol_fn = str(row_m.get("结构式文件名", "")).strip() or make_safe_mol_filename(en, cas_v, cid_v, style="en_only")
+
+                        prog.progress((idx_m + 0.3) / len(master_df), text=f"[{idx_m+1}/{len(master_df)}] 生成 {mol_fn} ...")
+                        if mol_fn in all_mols:
+                            continue
+                        ckey = ik_v or en or cas_v or sm_v or raw_v
+                        m_txt = mol_cache_all.get(ckey, {}).get("mol_text", "")
+                        if not m_txt:
+                            m_txt, m_src = fetch_mol_block(
+                                inchikey=ik_v,
+                                en_name=en,
+                                smiles=sm_v,
+                                cas=cas_v,
+                                title=en or cas_v or cid_v,
+                            )
+                            if m_txt:
+                                mol_cache_all[ckey] = {"mol_text": m_txt, "source": m_src}
+                        if m_txt:
+                            all_mols[mol_fn] = m_txt
+                        else:
+                            failed_list.append(f"{cid_v} {raw_v}")
+                    prog.empty()
+                    if all_mols:
+                        st.session_state["master_mol_zip_bytes"] = build_mol_only_zip(
+                            all_mols,
+                            target_folder=init_mol_folder,
+                            pack_title=f"暴露组学总表全套 .mol 初始化大包（共 {len(all_mols)} 个）",
+                        )
+                        msg = f"已成功生成 {len(all_mols)} 个独立 .mol 文件！请点击下方下载，直接全部解压到 `{normalize_windows_folder(init_mol_folder)}`。"
+                        if failed_list:
+                            msg += f"（另有 {len(failed_list)} 条未自动获取，多为氘代内标：{'、'.join(failed_list[:8])}）"
+                        st.session_state["master_mol_msg"] = msg
+                    else:
+                        st.session_state["master_mol_msg"] = "未能生成 .mol 文件，请检查网络连接。"
+                    st.rerun()
+
+            with mc_3:
                 out_bio = io.BytesIO()
                 with pd.ExcelWriter(out_bio, engine="openpyxl") as writer:
                     master_df.to_excel(writer, sheet_name="标准品总表_Master", index=False)
                 st.download_button(
-                    label="💾 下载最新版标准化总表 (.xlsx)",
+                    label="💾 ③ 下载最新版总表 (.xlsx)",
                     data=out_bio.getvalue(),
-                    file_name=f"暴露组学标准品总表_补全版_{datetime.datetime.now().strftime('%Y%m%d')}.xlsx",
+                    file_name=f"暴露组学标准品总表_标准化版_{datetime.datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                 )
 
+            if st.session_state.get("master_mol_msg"):
+                if "另有" in st.session_state["master_mol_msg"]:
+                    st.warning(st.session_state["master_mol_msg"])
+                else:
+                    st.success(st.session_state["master_mol_msg"])
+            if st.session_state.get("master_mol_zip_bytes"):
+                st.download_button(
+                    label="📦 下载总表全套 .mol 初始化大包 (.zip) → 直接解压至 D:\OneDrive - SHIMADZU\MOL",
+                    data=st.session_state["master_mol_zip_bytes"],
+                    file_name=f"Exposomics_MOL_All_{datetime.datetime.now().strftime('%Y%m%d')}.zip",
+                    mime="application/zip",
+                    type="primary",
+                )
 
 if __name__ == "__main__":
     main()
