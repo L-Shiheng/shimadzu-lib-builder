@@ -1,0 +1,1246 @@
+"""
+Shimadzu LC/Q-TOF HRAM MS/MS Library Builder (Exposomics Automation Workbench)
+Deployable on GitHub + Streamlit Community Cloud.
+"""
+
+from __future__ import annotations
+
+import datetime
+import io
+import json
+import os
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import openpyxl
+import pandas as pd
+import streamlit as st
+
+from core.chemistry import calc_exact_mass, calc_precursor_mz
+from core.method_master import (
+    TargetEvent,
+    align_method_with_master,
+    load_master_table,
+    parse_method_file,
+)
+from core.mzml_parser import (
+    CandidatePeak,
+    MzMLFileData,
+    PrecursorTrace,
+    ScanRecord,
+    detect_multice_candidate_peaks,
+    find_matching_trace,
+    parse_mzml_bytes,
+)
+from core.plotting import build_mirror_plot_fig, build_multice_chromatogram_fig
+from core.public_db import (
+    ReferenceSpectrum,
+    build_mzcloud_url,
+    fetch_pubchem_metadata,
+    fetch_reference_spectra_combined,
+    parse_msp_bytes,
+)
+from core.shimadzu_export import (
+    ExportRecord,
+    build_shimadzu_csv_bytes,
+    format_compound_name,
+)
+from core.spectrum_cleaner import (
+    CleanedPeakRow,
+    CleaningConfig,
+    clean_spectrum_four_layer,
+    cleaned_rows_to_dataframe,
+    rank_reference_spectra_for_ce,
+    renormalize_cleaned_rows,
+    score_candidate_peaks,
+)
+
+st.set_page_config(
+    page_title="岛津高分辨 MS/MS 自动建库工作台",
+    page_icon="🧪",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+DEFAULT_MASTER_PATH = os.path.join(os.path.dirname(__file__), "data", "暴露组学标准品总表_标准化版.xlsx")
+
+
+# ----------------------------
+# Cached loaders & API helpers
+# ----------------------------
+@st.cache_data(show_spinner=False)
+def cached_parse_mzml(file_bytes: bytes, filename: str) -> MzMLFileData:
+    return parse_mzml_bytes(file_bytes, filename)
+
+
+@st.cache_data(show_spinner=False)
+def cached_parse_msp(msp_bytes: bytes) -> List[ReferenceSpectrum]:
+    return parse_msp_bytes(msp_bytes)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def cached_pubchem(en_name: str, expected_mass: Optional[float]):
+    return fetch_pubchem_metadata(en_name, expected_exact_mass=expected_mass)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def cached_public_ms2(
+    inchikey: str,
+    en_name: str,
+    polarity: str,
+    use_massbank: bool,
+    use_mona: bool,
+) -> List[ReferenceSpectrum]:
+    return fetch_reference_spectra_combined(
+        inchikey=inchikey,
+        en_name=en_name,
+        polarity=polarity,
+        local_msp=None,
+        use_massbank=use_massbank,
+        use_mona=use_mona,
+    )
+
+
+def init_state() -> None:
+    defaults = {
+        "master_df": None,
+        "mzml_files": {},  # filename -> MzMLFileData
+        "method_df": None,
+        "method_filename": "",
+        "local_msp": [],
+        "targets": [],  # List[TargetEvent]
+        "ce_traces_by_target": {},  # idx -> Dict[ce, PrecursorTrace]
+        "candidates_by_target": {},  # idx -> List[CandidatePeak]
+        "scored_peaks_by_target": {},  # idx -> List[dict]
+        "ref_spectra_by_target": {},  # idx -> List[ReferenceSpectrum]
+        "curations": {},  # idx -> dict(selected_peak_id, scan_overrides, manual_keep_map, status)
+        "active_target_idx": 0,
+        "data_ready": False,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+    if st.session_state["master_df"] is None and os.path.exists(DEFAULT_MASTER_PATH):
+        st.session_state["master_df"] = load_master_table(DEFAULT_MASTER_PATH)
+
+
+def build_cleaning_config_from_sidebar() -> CleaningConfig:
+    return CleaningConfig(
+        ppm_tol=float(st.session_state.get("cfg_ppm_tol", 10.0)),
+        min_da_tol=float(st.session_state.get("cfg_min_da_tol", 0.005)),
+        mrm_q3_tol_da=float(st.session_state.get("cfg_mrm_tol", 0.15)),
+        precursor_upper_margin_da=float(st.session_state.get("cfg_prec_margin", 0.05)),
+        min_abs_intensity=float(st.session_state.get("cfg_min_abs_int", 100.0)),
+        main_rel_threshold_pct=float(st.session_state.get("cfg_main_rel_pct", 5.0)),
+        rescue_min_rel_pct=float(st.session_state.get("cfg_rescue_rel_pct", 0.5)),
+        min_peaks_floor=int(st.session_state.get("cfg_min_peaks_floor", 4)),
+        protect_precursor=bool(st.session_state.get("cfg_protect_prec", True)),
+        auto_drop_unassigned_high=bool(st.session_state.get("cfg_auto_drop_unassigned", True)),
+        replace_with_theoretical_mz=bool(st.session_state.get("cfg_replace_theo", False)),
+    )
+
+
+def get_active_scan_for_target_ce(
+    t_idx: int,
+    ce: float,
+) -> Tuple[Optional[ScanRecord], List[ScanRecord]]:
+    """Return currently active ScanRecord (respecting candidate selection & manual scan override) and all non-empty scans in trace."""
+    ce_traces: Dict[float, PrecursorTrace] = st.session_state["ce_traces_by_target"].get(t_idx, {})
+    trace = ce_traces.get(ce)
+    all_scans = trace.non_empty_scans if trace else []
+
+    cur = st.session_state["curations"].get(t_idx, {})
+    override_scan_num = cur.get("scan_overrides", {}).get(ce)
+    if override_scan_num is not None and all_scans:
+        for sc in all_scans:
+            if sc.scan_num == override_scan_num:
+                return sc, all_scans
+
+    sel_pid = cur.get("selected_peak_id")
+    cands: List[CandidatePeak] = st.session_state["candidates_by_target"].get(t_idx, [])
+    for c in cands:
+        if c.peak_id == sel_pid:
+            return c.ce_scan_map.get(ce), all_scans
+
+    if cands:
+        return cands[0].ce_scan_map.get(ce), all_scans
+    return None, all_scans
+
+
+def get_cleaned_rows_for_target_ce(
+    t_idx: int,
+    ce: float,
+    cfg: CleaningConfig,
+    override_replace_theo: Optional[bool] = None,
+) -> Tuple[List[CleanedPeakRow], str, Optional[ScanRecord]]:
+    """Compute 4-layer cleaned peaks and apply any manual checkbox edits stored in session state."""
+    target: TargetEvent = st.session_state["targets"][t_idx]
+    scan, _ = get_active_scan_for_target_ce(t_idx, ce)
+    if scan is None:
+        return [], "该 CE 在此保留时间处无有效二级谱图", None
+
+    refs: List[ReferenceSpectrum] = st.session_state["ref_spectra_by_target"].get(t_idx, [])
+    use_cfg = CleaningConfig(**cfg.__dict__)
+    if override_replace_theo is not None:
+        use_cfg.replace_with_theoretical_mz = override_replace_theo
+
+    rows, qc_msg = clean_spectrum_four_layer(
+        scan=scan,
+        parent_formula=target.formula,
+        adduct=target.adduct,
+        polarity=target.polarity,
+        theoretical_precursor_mz=target.theoretical_precursor_mz,
+        ref_spectra=refs,
+        mrm_q3_quant=target.mrm_q3_quant,
+        mrm_q3_qual=target.mrm_q3_qual,
+        cfg=use_cfg,
+    )
+
+    # Apply manual checkbox overrides if user edited this (ce, scan_num)
+    cur = st.session_state["curations"].get(t_idx, {})
+    manual_map: Dict[float, bool] = cur.get("manual_keep_map", {}).get((ce, scan.scan_num), {})
+    if manual_map:
+        for r in rows:
+            k = round(r.measured_mz, 5)
+            if k in manual_map:
+                if r.keep != manual_map[k]:
+                    r.keep = manual_map[k]
+                    r.tag = "人工勾选入库" if r.keep else "人工取消剔除"
+        rows = renormalize_cleaned_rows(rows, replace_theoretical=use_cfg.replace_with_theoretical_mz)
+
+    return rows, qc_msg, scan
+
+
+def run_alignment_and_peak_detection(
+    mzml_map: Dict[str, MzMLFileData],
+    method_df: Optional[pd.DataFrame],
+    master_df: Optional[pd.DataFrame],
+    mz_tol_da: float = 0.008,
+) -> None:
+    """Align method/master/mzMLs and run multi-CE chromatographic peak detection for all targets."""
+    # Collect mzML unique traces summary in case method_df is not uploaded
+    trace_summary_dict: Dict[Tuple[str, float], Tuple[float, float]] = {}
+    for mf in mzml_map.values():
+        for (pol, _), tr in mf.traces.items():
+            key = (pol, round(tr.precursor_mz, 4))
+            rt_lo = float(tr.rt_array[0]) if len(tr.rt_array) else 0.0
+            rt_hi = float(tr.rt_array[-1]) if len(tr.rt_array) else 60.0
+            if key not in trace_summary_dict:
+                trace_summary_dict[key] = (rt_lo, rt_hi)
+            else:
+                old_lo, old_hi = trace_summary_dict[key]
+                trace_summary_dict[key] = (min(old_lo, rt_lo), max(old_hi, rt_hi))
+
+    trace_summary_list = [(k[0], k[1], v[0], v[1]) for k, v in sorted(trace_summary_dict.items())]
+    targets = align_method_with_master(method_df, master_df, mzml_traces_summary=trace_summary_list, mz_tol_da=mz_tol_da)
+
+    ce_traces_by_target: Dict[int, Dict[float, PrecursorTrace]] = {}
+    candidates_by_target: Dict[int, List[CandidatePeak]] = {}
+    scored_peaks_by_target: Dict[int, List[Dict]] = {}
+    ref_spectra_by_target: Dict[int, List[ReferenceSpectrum]] = {}
+    curations: Dict[int, Dict] = {}
+
+    local_msp: List[ReferenceSpectrum] = st.session_state.get("local_msp", [])
+
+    # Sort mzML files by dominant CE
+    for idx, t in enumerate(targets):
+        ce_traces: Dict[float, PrecursorTrace] = {}
+        for mf in sorted(mzml_map.values(), key=lambda x: x.dominant_ce):
+            tr = find_matching_trace(mf, t.method_precursor_mz, t.polarity, tol_da=mz_tol_da)
+            if tr is not None:
+                ce_val = round(tr.ce if tr.ce > 0 else mf.dominant_ce, 2)
+                # Avoid collision if two files share exact CE (add tiny offset or prefer larger TIC)
+                if ce_val not in ce_traces or float(np.max(tr.tic_array)) > float(np.max(ce_traces[ce_val].tic_array)):
+                    ce_traces[ce_val] = tr
+
+        ce_traces_by_target[idx] = ce_traces
+        cands = detect_multice_candidate_peaks(
+            ce_traces,
+            rt_start=t.rt_start,
+            rt_end=t.rt_end,
+            max_candidates=5,
+        )
+        candidates_by_target[idx] = cands
+
+        # Pre-populate any local MSP matches immediately
+        local_refs = (
+            fetch_reference_spectra_combined(
+                inchikey=t.inchikey,
+                en_name=t.en_name,
+                polarity=t.polarity,
+                local_msp=local_msp,
+                precursor_mz=t.method_precursor_mz,
+                use_massbank=False,
+                use_mona=False,
+            )
+            if local_msp
+            else []
+        )
+        ref_spectra_by_target[idx] = local_refs
+
+        scored = score_candidate_peaks(
+            candidates=cands,
+            ref_spectra=local_refs,
+            theoretical_precursor_mz=t.theoretical_precursor_mz,
+            ref_rt=t.ref_rt,
+            mrm_q3_quant=t.mrm_q3_quant,
+            mrm_q3_qual=t.mrm_q3_qual,
+        )
+        scored_peaks_by_target[idx] = scored
+
+        default_pid = scored[0]["peak_id"] if scored else None
+        curations[idx] = {
+            "selected_peak_id": default_pid,
+            "scan_overrides": {},
+            "manual_keep_map": {},
+            "ref_idx_override": {},
+            "status": "pending",  # pending / confirmed / skipped
+        }
+
+    # Smart distinct peak assignment for isomer groups sharing the exact same candidate list
+    isomer_groups: Dict[str, List[int]] = {}
+    for idx, t in enumerate(targets):
+        if t.is_isomer_group and t.isomer_group_id:
+            isomer_groups.setdefault(t.isomer_group_id, []).append(idx)
+    for gid, idxs in isomer_groups.items():
+        used_pids = set()
+        # Sort group members by ref_rt if known
+        idxs_sorted = sorted(idxs, key=lambda i: targets[i].ref_rt if targets[i].ref_rt is not None else 999.0)
+        for i in idxs_sorted:
+            scored = scored_peaks_by_target[i]
+            chosen = None
+            for item in scored:
+                if item["peak_id"] not in used_pids:
+                    chosen = item["peak_id"]
+                    break
+            if chosen is not None:
+                curations[i]["selected_peak_id"] = chosen
+                used_pids.add(chosen)
+
+    st.session_state["targets"] = targets
+    st.session_state["ce_traces_by_target"] = ce_traces_by_target
+    st.session_state["candidates_by_target"] = candidates_by_target
+    st.session_state["scored_peaks_by_target"] = scored_peaks_by_target
+    st.session_state["ref_spectra_by_target"] = ref_spectra_by_target
+    st.session_state["curations"] = curations
+    st.session_state["active_target_idx"] = 0
+    st.session_state["data_ready"] = True
+
+
+def render_sidebar() -> Dict:
+    st.sidebar.title("⚙️ 参数与全局配置")
+
+    with st.sidebar.expander("🧹 SOP 四层除杂与白名单规则", expanded=True):
+        st.slider("SOP 相对响应主阈值 (%)", 0.5, 20.0, 5.0, 0.5, key="cfg_main_rel_pct", help="岛津 SOP 4.2 默认 5% (≥500,000 / 10,000,000)")
+        st.slider("公库/MRM 白名单低响应捞回下限 (%)", 0.0, 5.0, 0.5, 0.1, key="cfg_rescue_rel_pct", help="命中公库标准碎片或总表 MRM Q3 时，低于 5% 亦优先保留")
+        st.number_input("最少保留峰数保底 (SOP 4.2)", 1, 15, 4, 1, key="cfg_min_peaks_floor")
+        st.number_input("原始绝对强度底噪下限 (counts)", 0, 5000, 100, 50, key="cfg_min_abs_int")
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.number_input("质量容差 (ppm)", 2.0, 50.0, 10.0, 1.0, key="cfg_ppm_tol")
+        with col_b:
+            st.number_input("最小容差 (Da)", 0.001, 0.050, 0.005, 0.001, format="%.3f", key="cfg_min_da_tol")
+        st.checkbox("保护残留母离子峰 (SOP 4.2)", value=True, key="cfg_protect_prec")
+        st.checkbox("自动剔除无合法子式且未命中公库的高响应杂峰", value=True, key="cfg_auto_drop_unassigned")
+        st.checkbox("导出时替换为理论精确 m/z (SOP 4.2)", value=False, key="cfg_replace_theo", help="开启后将母离子与通过子分子式验证的碎片替换为理论精确 m/z")
+
+    with st.sidebar.expander("🌐 公共数据库与检索源", expanded=False):
+        use_massbank = st.checkbox("启用 MassBank Europe API (主库)", value=True)
+        use_mona = st.checkbox("启用 MoNA REST API (补充库)", value=True)
+        auto_pubchem = st.checkbox("检索时自动用 PubChem 补全 CAS/SMILES/InChI", value=True)
+
+    with st.sidebar.expander("📋 岛津库导出全局元数据预设", expanded=False):
+        name_style = st.selectbox(
+            "化合物命名格式",
+            options=["en_cn_ce", "en_space_cn_ce", "raw_ce"],
+            format_func=lambda x: {
+                "en_cn_ce": "英文名-原始中文名-CExx (如 Sulfamerazine-磺胺-磺胺甲嘧啶-CE45)",
+                "en_space_cn_ce": "英文名 原始中文名-CExx (如 Cimbuterol 兴奋剂-西布特罗-CE45)",
+                "raw_ce": "原始中文名-CExx (如 磺胺-磺胺甲嘧啶-CE45)",
+            }[x],
+            index=0,
+        )
+        ionization = st.text_input("电离方法", value="ESI")
+        cid_gas_flow = st.text_input("碰撞气流量", value="17.0000")
+        cid_gas_type = st.text_input("碰撞气类型", value="Argon")
+        column_name = st.text_input("色谱柱", value="")
+        analyst = st.text_input("分析者", value="System Administrator")
+        analysis_dt = st.text_input("分析日期和时间", value=datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S"))
+        provider = st.text_input("提供方", value="Shimadzu China Innovation Center")
+        default_type = st.text_input("默认类型 (总表有分类时自动附加)", value="暴露组学")
+        include_smiles = st.checkbox("CSV 中写入 SMILES 与 InChI", value=True)
+        trailing_comma = st.checkbox("严格复刻岛津行尾逗号格式", value=True)
+
+    return {
+        "use_massbank": use_massbank,
+        "use_mona": use_mona,
+        "auto_pubchem": auto_pubchem,
+        "name_style": name_style,
+        "ionization": ionization,
+        "cid_gas_flow": cid_gas_flow,
+        "cid_gas_type": cid_gas_type,
+        "column_name": column_name,
+        "analyst": analyst,
+        "analysis_dt": analysis_dt,
+        "provider": provider,
+        "default_type": default_type,
+        "include_smiles": include_smiles,
+        "trailing_comma": trailing_comma,
+    }
+
+
+def main() -> None:
+    init_state()
+    opts = render_sidebar()
+    cfg = build_cleaning_config_from_sidebar()
+
+    st.title("🧪 岛津 LC/Q-TOF 高分辨 MS/MS 自动建库工作台")
+    st.caption("支持多 CE 批量解析 · 跨针 RT 锚定 · MassBank/MoNA 镜像对比选峰 · 岛津 SOP 四层除杂与公库白名单捞回 · 岛津库 CSV 一键导出")
+
+    tab_upload, tab_review, tab_overview, tab_export = st.tabs(
+        [
+            "1️⃣ 数据导入与公库检索",
+            "2️⃣ 交互镜像复核工作台",
+            "3️⃣ 全批次总览与质控",
+            "4️⃣ 岛津 CSV 导出与总表工具",
+        ]
+    )
+
+    # ==========================================================
+    # TAB 1: Data Upload, Alignment, and Public DB Enrichment
+    # ==========================================================
+    with tab_upload:
+        col1, col2 = st.columns([1.2, 1.0])
+
+        with col1:
+            st.subheader("① 上传采集数据与方法参数")
+            mzml_uploads = st.file_uploader(
+                "上传一个或多个不同 CE 的 .mzML / .mzML.gz 文件（建议同混标多 CE 一起拖入）",
+                type=["mzml", "gz"],
+                accept_multiple_files=True,
+                help="推荐本地 gzip 压缩为 .mzML.gz 后上传，体积缩小约 85%，速度极快。",
+            )
+            method_upload = st.file_uploader(
+                "上传对应 LabSolutions 方法参数表（.xlsx / .csv，如 法4-方法文件-ce35.xlsx）",
+                type=["xlsx", "xls", "csv"],
+                help="同套混标多个 CE 文件只需上传一份方法表，程序自动以 mzML 内部真实 CE 为准。",
+            )
+
+        with col2:
+            st.subheader("② 标准品总表与可选本地谱库")
+            master_upload = st.file_uploader(
+                "上传自定义标准品总表（留空则自动使用内置 180 条标准化总表）",
+                type=["xlsx", "xls", "csv"],
+            )
+            if master_upload is not None:
+                try:
+                    st.session_state["master_df"] = load_master_table(master_upload)
+                    st.success(f"已加载自定义总表：{len(st.session_state['master_df'])} 条化合物")
+                except Exception as e:
+                    st.error(f"总表解析失败：{e}")
+            elif st.session_state["master_df"] is not None:
+                st.info(f"当前使用内置标准化总表：{len(st.session_state['master_df'])} 条暴露组标准品")
+
+            msp_upload = st.file_uploader(
+                "（可选）上传本地 .msp 参考谱库（离线秒匹配，优先级高于线上库）",
+                type=["msp"],
+            )
+            if msp_upload is not None:
+                local_sp = cached_parse_msp(msp_upload.getvalue())
+                st.session_state["local_msp"] = local_sp
+                st.success(f"已加载本地 MSP 谱库：{len(local_sp)} 张参考谱图")
+
+        st.divider()
+        col_btn1, col_btn2, col_btn3 = st.columns([1.2, 1.3, 1.2])
+        with col_btn1:
+            run_parse = st.button("🚀 解析 mzML 并对齐方法与总表", type="primary", use_container_width=True)
+        with col_btn2:
+            run_db_batch = st.button(
+                "🌐 一键联网补全 PubChem 并拉取公库 MS/MS",
+                disabled=not st.session_state["data_ready"],
+                use_container_width=True,
+                help="为本次所有化合物补全 CAS/SMILES/InChI/InChIKey，拉取 MassBank & MoNA 标准谱并重算多峰匹配打分。",
+            )
+        with col_btn3:
+            auto_confirm_btn = st.button(
+                "⚡ 一键批量确认高置信度单峰条目",
+                disabled=not st.session_state["data_ready"],
+                use_container_width=True,
+                help="自动将“仅检出 1 个主峰 + 非异构体 + 精确质量校验通过”的条目设为已确认，仅把多峰/异构体留作人工复核。",
+            )
+
+        if run_parse:
+            if not mzml_uploads:
+                st.warning("请先至少上传一个 .mzML 或 .mzML.gz 数据文件。")
+            else:
+                mzml_map: Dict[str, MzMLFileData] = {}
+                prog = st.progress(0.0, text="正在流式解析 mzML 文件...")
+                for i, uf in enumerate(mzml_uploads):
+                    prog.progress((i + 0.3) / len(mzml_uploads), text=f"正在解析 {uf.name} ...")
+                    mzml_map[uf.name] = cached_parse_mzml(uf.getvalue(), uf.name)
+                    prog.progress((i + 1.0) / len(mzml_uploads), text=f"已解析 {uf.name}")
+                prog.empty()
+
+                method_df = None
+                if method_upload is not None:
+                    try:
+                        method_df = parse_method_file(method_upload.getvalue(), method_upload.name)
+                        st.session_state["method_filename"] = method_upload.name
+                    except Exception as e:
+                        st.error(f"方法表解析失败：{e}")
+                        st.stop()
+
+                st.session_state["mzml_files"] = mzml_map
+                st.session_state["method_df"] = method_df
+
+                with st.spinner("正在执行方法对齐、异构体检测与多 CE 跨针寻峰..."):
+                    run_alignment_and_peak_detection(
+                        mzml_map=mzml_map,
+                        method_df=method_df,
+                        master_df=st.session_state["master_df"],
+                    )
+                st.success(
+                    f"解析完成！共载入 {len(mzml_map)} 个 mzML 文件，对齐 {len(st.session_state['targets'])} 个目标事件。"
+                )
+
+        if run_db_batch and st.session_state["data_ready"]:
+            targets: List[TargetEvent] = st.session_state["targets"]
+            prog = st.progress(0.0, text="开始联网检索 PubChem 与 MassBank/MoNA...")
+            local_msp = st.session_state.get("local_msp", [])
+            master_df = st.session_state.get("master_df")
+
+            hit_pubchem = 0
+            hit_ms2 = 0
+            for idx, t in enumerate(targets):
+                prog.progress((idx + 0.2) / max(len(targets), 1), text=f"[{idx+1}/{len(targets)}] 正在检索 {t.cn_name or t.raw_method_name} ...")
+                query_name = t.en_name or t.cn_name
+
+                if opts["auto_pubchem"] and query_name and (not t.cas or not t.inchikey or not t.smiles):
+                    pc = cached_pubchem(query_name, t.exact_mass)
+                    if pc.cid is not None:
+                        if pc.mass_verified or t.exact_mass is None:
+                            hit_pubchem += 1
+                            if pc.cas and not t.cas:
+                                t.cas = pc.cas
+                            if pc.smiles and not t.smiles:
+                                t.smiles = pc.smiles
+                            if pc.inchi and not t.inchi:
+                                t.inchi = pc.inchi
+                            if pc.inchikey and not t.inchikey:
+                                t.inchikey = pc.inchikey
+                            if not t.formula and pc.formula:
+                                t.formula = pc.formula
+                                t.exact_mass = calc_exact_mass(pc.formula)
+                                t.theoretical_precursor_mz = calc_precursor_mz(pc.formula, t.adduct)
+                            # Sync back into in-memory master_df so user can download enriched master table!
+                            if master_df is not None and t.compound_id:
+                                mask = master_df["化合物ID"] == t.compound_id
+                                if mask.any():
+                                    if t.cas:
+                                        master_df.loc[mask, "CAS号"] = t.cas
+                                    if t.smiles:
+                                        master_df.loc[mask, "SMILES"] = t.smiles
+                                    if t.inchi:
+                                        master_df.loc[mask, "InChI"] = t.inchi
+                                    if t.inchikey:
+                                        master_df.loc[mask, "InChIKey"] = t.inchikey
+                        else:
+                            t.notes = (t.notes + " | " if t.notes else "") + pc.status_msg
+
+                # Fetch MS/MS reference spectra
+                online_refs = cached_public_ms2(
+                    inchikey=t.inchikey,
+                    en_name=t.en_name,
+                    polarity=t.polarity,
+                    use_massbank=opts["use_massbank"],
+                    use_mona=opts["use_mona"],
+                )
+                local_refs = (
+                    fetch_reference_spectra_combined(
+                        inchikey=t.inchikey,
+                        en_name=t.en_name,
+                        polarity=t.polarity,
+                        local_msp=local_msp,
+                        precursor_mz=t.method_precursor_mz,
+                        use_massbank=False,
+                        use_mona=False,
+                    )
+                    if local_msp
+                    else []
+                )
+                all_refs = local_refs + online_refs
+                st.session_state["ref_spectra_by_target"][idx] = all_refs
+                if all_refs:
+                    hit_ms2 += 1
+
+                # Re-score candidate peaks with newly fetched reference spectra
+                cands = st.session_state["candidates_by_target"].get(idx, [])
+                scored = score_candidate_peaks(
+                    candidates=cands,
+                    ref_spectra=all_refs,
+                    theoretical_precursor_mz=t.theoretical_precursor_mz,
+                    ref_rt=t.ref_rt,
+                    mrm_q3_quant=t.mrm_q3_quant,
+                    mrm_q3_qual=t.mrm_q3_qual,
+                )
+                st.session_state["scored_peaks_by_target"][idx] = scored
+                if scored and st.session_state["curations"][idx]["status"] == "pending":
+                    st.session_state["curations"][idx]["selected_peak_id"] = scored[0]["peak_id"]
+
+            # Re-apply distinct assignment for isomer groups
+            isomer_groups: Dict[str, List[int]] = {}
+            for idx, t in enumerate(targets):
+                if t.is_isomer_group and t.isomer_group_id:
+                    isomer_groups.setdefault(t.isomer_group_id, []).append(idx)
+            for gid, idxs in isomer_groups.items():
+                used_pids = set()
+                # Prioritize isomer with highest DB cosine score first
+                idxs_sorted = sorted(
+                    idxs,
+                    key=lambda i: st.session_state["scored_peaks_by_target"][i][0]["total_score"]
+                    if st.session_state["scored_peaks_by_target"][i]
+                    else 0.0,
+                    reverse=True,
+                )
+                for i in idxs_sorted:
+                    for item in st.session_state["scored_peaks_by_target"][i]:
+                        if item["peak_id"] not in used_pids:
+                            st.session_state["curations"][i]["selected_peak_id"] = item["peak_id"]
+                            used_pids.add(item["peak_id"])
+                            break
+
+            prog.empty()
+            st.success(f"联网检索完成！PubChem 校验补全 {hit_pubchem} 条，成功获取公库 MS/MS 标准谱 {hit_ms2}/{len(targets)} 条。")
+
+        if auto_confirm_btn and st.session_state["data_ready"]:
+            cnt = 0
+            for idx, t in enumerate(st.session_state["targets"]):
+                cands = st.session_state["candidates_by_target"].get(idx, [])
+                scored = st.session_state["scored_peaks_by_target"].get(idx, [])
+                cur = st.session_state["curations"][idx]
+                if cur["status"] != "pending":
+                    continue
+                if len(cands) == 1 and not t.is_isomer_group and t.mass_check_ok and cands[0].max_bpi >= 800:
+                    cur["status"] = "confirmed"
+                    cnt += 1
+                elif len(cands) > 1 and not t.is_isomer_group and scored and scored[0]["best_cosine"] >= 0.85:
+                    # Multi-peak but public DB gives high-confidence unique match
+                    if len(scored) < 2 or (scored[0]["best_cosine"] - scored[1]["best_cosine"]) >= 0.25:
+                        cur["status"] = "confirmed"
+                        cnt += 1
+            st.success(f"已批量自动确认 {cnt} 条高置信度化合物，其余条目请到【2️⃣ 交互镜像复核工作台】逐一核对。")
+
+        # Show uploaded file summary
+        if st.session_state["mzml_files"]:
+            st.subheader("已载入的 mzML 文件概览")
+            f_rows = []
+            for fn, mf in sorted(st.session_state["mzml_files"].items(), key=lambda x: x[1].dominant_ce):
+                f_rows.append(
+                    {
+                        "文件名": fn,
+                        "原始 LCD": mf.source_filename,
+                        "仪器": mf.instrument,
+                        "主极性": mf.dominant_polarity,
+                        "碰撞能量 (eV)": mf.dominant_ce,
+                        "通道数": len(mf.traces),
+                        "总 MS2 扫描": mf.total_ms2_scans,
+                        "非空有效扫描": mf.non_empty_ms2_scans,
+                    }
+                )
+            st.dataframe(pd.DataFrame(f_rows), use_container_width=True, hide_index=True)
+
+            # File mismatch warning
+            if st.session_state["targets"]:
+                matched_ev = sum(1 for idx in range(len(st.session_state["targets"])) if len(st.session_state["ce_traces_by_target"].get(idx, {})) > 0)
+                total_ev = len(st.session_state["targets"])
+                if matched_ev < total_ev:
+                    st.warning(
+                        f"⚠️ 注意：方法表共 {total_ev} 个事件，但仅有 {matched_ev} 个在当前 mzML 文件中找到匹配的前体离子通道。请核对方法表与 mzML 是否属于同一混标分法！"
+                    )
+
+    # ==========================================================
+    # TAB 2: Interactive Mirror-Plot Curation Workbench
+    # ==========================================================
+    with tab_review:
+        if not st.session_state["data_ready"] or not st.session_state["targets"]:
+            st.info("请先在【1️⃣ 数据导入与公库检索】上传 mzML 文件并点击解析。")
+        else:
+            targets: List[TargetEvent] = st.session_state["targets"]
+
+            # Filter bar
+            f_col1, f_col2, f_col3 = st.columns([1.2, 2.2, 1.0])
+            with f_col1:
+                filter_mode = st.radio(
+                    "筛选范围",
+                    options=["全部", "仅待复核", "多峰/异构体", "已确认"],
+                    horizontal=True,
+                    label_visibility="collapsed",
+                )
+
+            filtered_indices: List[int] = []
+            for i, t in enumerate(targets):
+                st_flag = st.session_state["curations"][i]["status"]
+                n_cands = len(st.session_state["candidates_by_target"].get(i, []))
+                if filter_mode == "全部":
+                    filtered_indices.append(i)
+                elif filter_mode == "仅待复核" and st_flag == "pending":
+                    filtered_indices.append(i)
+                elif filter_mode == "多峰/异构体" and (n_cands > 1 or t.is_isomer_group):
+                    filtered_indices.append(i)
+                elif filter_mode == "已确认" and st_flag == "confirmed":
+                    filtered_indices.append(i)
+
+            if not filtered_indices:
+                st.success(f"当前筛选条件「{filter_mode}」下没有条目！")
+            else:
+                if st.session_state["active_target_idx"] not in filtered_indices:
+                    st.session_state["active_target_idx"] = filtered_indices[0]
+
+                def _fmt_target_label(i: int) -> str:
+                    t = targets[i]
+                    st_icon = {"pending": "⏳", "confirmed": "✅", "skipped": "🚫"}[st.session_state["curations"][i]["status"]]
+                    n_c = len(st.session_state["candidates_by_target"].get(i, []))
+                    iso = " [异构体]" if t.is_isomer_group else ""
+                    multi = f" [{n_c}峰]" if n_c > 1 else ""
+                    n_ref = len(st.session_state["ref_spectra_by_target"].get(i, []))
+                    db_tag = " 🌐" if n_ref > 0 else ""
+                    return f"{st_icon} Ev{t.event_no:02d} | {t.raw_method_name} ({t.method_precursor_mz:.4f}){iso}{multi}{db_tag}"
+
+                with f_col2:
+                    cur_pos = filtered_indices.index(st.session_state["active_target_idx"])
+                    chosen_idx = st.selectbox(
+                        "选择化合物",
+                        options=filtered_indices,
+                        index=cur_pos,
+                        format_func=_fmt_target_label,
+                        label_visibility="collapsed",
+                    )
+                    st.session_state["active_target_idx"] = chosen_idx
+
+                with f_col3:
+                    nav_c1, nav_c2 = st.columns(2)
+                    with nav_c1:
+                        if st.button("◀ 上一个", use_container_width=True):
+                            st.session_state["active_target_idx"] = filtered_indices[(cur_pos - 1) % len(filtered_indices)]
+                            st.rerun()
+                    with nav_c2:
+                        if st.button("下一个 ▶", use_container_width=True):
+                            st.session_state["active_target_idx"] = filtered_indices[(cur_pos + 1) % len(filtered_indices)]
+                            st.rerun()
+
+                t_idx = st.session_state["active_target_idx"]
+                t = targets[t_idx]
+                cur = st.session_state["curations"][t_idx]
+                ce_traces: Dict[float, PrecursorTrace] = st.session_state["ce_traces_by_target"].get(t_idx, {})
+                cands: List[CandidatePeak] = st.session_state["candidates_by_target"].get(t_idx, [])
+                scored_peaks: List[Dict] = st.session_state["scored_peaks_by_target"].get(t_idx, [])
+                ref_spectra: List[ReferenceSpectrum] = st.session_state["ref_spectra_by_target"].get(t_idx, [])
+
+                # Header status card
+                h_c1, h_c2, h_c3, h_c4 = st.columns([2.2, 1.4, 1.2, 1.0])
+                with h_c1:
+                    st.markdown(f"### {t.raw_method_name}  `{t.en_name or '未填英文名'}`")
+                    meta_parts = [
+                        f"分子式: **{t.formula or '缺失'}**",
+                        f"加合: **{t.adduct}**",
+                        f"理论前体: **{t.theoretical_precursor_mz:.4f}**" if t.theoretical_precursor_mz else f"方法前体: **{t.method_precursor_mz:.4f}**",
+                        f"CAS: **{t.cas or '未补全'}**",
+                    ]
+                    if t.ref_rt is not None:
+                        meta_parts.append(f"参考RT: **{t.ref_rt:.3f} min**")
+                    st.caption(" | ".join(meta_parts))
+                with h_c2:
+                    if t.is_isomer_group:
+                        st.warning(f"⚠️ 同分异构体组: {t.isomer_group_id}")
+                    elif not t.mass_check_ok:
+                        st.error(f"❌ 质量校验异常: {t.notes}")
+                    else:
+                        st.success("✅ 精确质量校验通过")
+                with h_c3:
+                    if st.button("🌐 单独刷新本条目公库", key=f"single_db_{t_idx}", use_container_width=True):
+                        with st.spinner("正在查询 PubChem 与 MassBank/MoNA..."):
+                            if t.en_name:
+                                pc = cached_pubchem(t.en_name, t.exact_mass)
+                                if pc.cid and (pc.mass_verified or t.exact_mass is None):
+                                    t.cas = t.cas or pc.cas
+                                    t.smiles = t.smiles or pc.smiles
+                                    t.inchi = t.inchi or pc.inchi
+                                    t.inchikey = t.inchikey or pc.inchikey
+                            online_refs = cached_public_ms2(
+                                t.inchikey, t.en_name, t.polarity, opts["use_massbank"], opts["use_mona"]
+                            )
+                            local_msp = st.session_state.get("local_msp", [])
+                            local_refs = (
+                                fetch_reference_spectra_combined(
+                                    t.inchikey, t.en_name, t.polarity, local_msp, t.method_precursor_mz, False, False
+                                )
+                                if local_msp
+                                else []
+                            )
+                            st.session_state["ref_spectra_by_target"][t_idx] = local_refs + online_refs
+                            st.session_state["scored_peaks_by_target"][t_idx] = score_candidate_peaks(
+                                cands,
+                                st.session_state["ref_spectra_by_target"][t_idx],
+                                t.theoretical_precursor_mz,
+                                t.ref_rt,
+                                t.mrm_q3_quant,
+                                t.mrm_q3_qual,
+                            )
+                        st.rerun()
+                with h_c4:
+                    st.link_button("🔗 打开 mzCloud 速查", build_mzcloud_url(t.en_name, t.inchikey), use_container_width=True)
+
+                if not ce_traces:
+                    st.error("当前上传的 mzML 文件中未找到匹配该事件前体离子的扫描通道。")
+                else:
+                    sorted_ces = sorted(ce_traces.keys())
+
+                    # Layout: Left = Multi-CE Chromatogram + Candidate Peaks; Right = Mirror Plot
+                    left_col, right_col = st.columns([1.05, 1.35])
+
+                    with left_col:
+                        # Candidate peak selector (cross-CE synced!)
+                        if scored_peaks:
+                            pid_options = [sp["peak_id"] for sp in scored_peaks]
+                            cur_pid = cur.get("selected_peak_id")
+                            if cur_pid not in pid_options:
+                                cur_pid = pid_options[0]
+                                cur["selected_peak_id"] = cur_pid
+
+                            def _fmt_peak_option(pid: int) -> str:
+                                sp = next(x for x in scored_peaks if x["peak_id"] == pid)
+                                star = "★推荐 " if pid == scored_peaks[0]["peak_id"] else ""
+                                db_s = f" | Cos:{sp['best_cosine']:.2f}/Ent:{sp['best_entropy']:.2f}" if ref_spectra else ""
+                                mrm_s = f" | MRM:{'+'.join(sp['mrm_hits'])}" if sp["mrm_hits"] else ""
+                                rtd_s = f" | ΔRT:{sp['rt_diff']:.2f}m" if sp["rt_diff"] is not None else ""
+                                return f"{star}Peak {pid}: RT {sp['apex_rt']:.3f}m (TIC {sp['max_tic']:,.0f}){db_s}{mrm_s}{rtd_s}"
+
+                            new_pid = st.radio(
+                                "候选色谱峰选择（选一次全 CE 自动联动）",
+                                options=pid_options,
+                                index=pid_options.index(cur_pid),
+                                format_func=_fmt_peak_option,
+                                key=f"peak_radio_{t_idx}",
+                            )
+                            if new_pid != cur["selected_peak_id"]:
+                                cur["selected_peak_id"] = new_pid
+                                cur["scan_overrides"] = {}  # reset scan micro-tuning when switching peaks
+                                st.rerun()
+                        else:
+                            st.warning("该事件在采集窗口内未检测到显著色谱峰。")
+
+                        # CE selector for right-hand mirror plot & scan stepping
+                        active_ce = st.radio(
+                            "查看/微调碰撞能量 (各 CE 独立建库不融合)",
+                            options=sorted_ces,
+                            format_func=lambda x: f"CE {x:g} eV",
+                            horizontal=True,
+                            key=f"active_ce_{t_idx}",
+                        )
+
+                        active_scan, all_ce_scans = get_active_scan_for_target_ce(t_idx, active_ce)
+
+                        # Plot Multi-CE overlay chromatogram
+                        chrom_fig = build_multice_chromatogram_fig(
+                            ce_traces=ce_traces,
+                            candidates=cands,
+                            selected_peak_id=cur.get("selected_peak_id"),
+                            active_scan_rt=active_scan.rt_min if active_scan else None,
+                            ref_rt=t.ref_rt,
+                            rt_start=t.rt_start,
+                            rt_end=t.rt_end,
+                        )
+                        st.plotly_chart(chrom_fig, use_container_width=True)
+
+                        # Scan micro-stepping controls
+                        if all_ce_scans and active_scan is not None:
+                            scan_nums = [s.scan_num for s in all_ce_scans]
+                            pos_s = scan_nums.index(active_scan.scan_num) if active_scan.scan_num in scan_nums else 0
+                            sc_c1, sc_c2, sc_c3, sc_c4 = st.columns([0.9, 1.8, 0.9, 1.0])
+                            with sc_c1:
+                                if st.button("◀ 上一Scan", key=f"prev_sc_{t_idx}_{active_ce}", use_container_width=True, disabled=(pos_s <= 0)):
+                                    cur["scan_overrides"][active_ce] = all_ce_scans[pos_s - 1].scan_num
+                                    st.rerun()
+                            with sc_c2:
+                                st.markdown(
+                                    f"<div style='text-align:center;padding-top:6px;font-size:13px;'>"
+                                    f"<b>Scan #{active_scan.scan_num}</b> | RT {active_scan.rt_min:.3f}m | TIC {active_scan.tic:,.0f}</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with sc_c3:
+                                if st.button("下一Scan ▶", key=f"next_sc_{t_idx}_{active_ce}", use_container_width=True, disabled=(pos_s >= len(all_ce_scans) - 1)):
+                                    cur["scan_overrides"][active_ce] = all_ce_scans[pos_s + 1].scan_num
+                                    st.rerun()
+                            with sc_c4:
+                                if st.button("复位峰顶", key=f"reset_sc_{t_idx}_{active_ce}", use_container_width=True):
+                                    cur["scan_overrides"].pop(active_ce, None)
+                                    st.rerun()
+
+                    with right_col:
+                        # Mirror plot controls
+                        mc1, mc2, mc3 = st.columns([2.2, 1.0, 1.0])
+                        ranked_refs = rank_reference_spectra_for_ce(active_scan, ref_spectra, active_ce) if active_scan else []
+
+                        selected_sim = None
+                        with mc1:
+                            if ranked_refs:
+                                ref_idx_opt = list(range(len(ranked_refs)))
+                                saved_ri = cur.get("ref_idx_override", {}).get(active_ce, 0)
+                                if saved_ri >= len(ranked_refs):
+                                    saved_ri = 0
+                                chosen_ri = st.selectbox(
+                                    "选择对比的公共库标准谱（按相似度+能量自动排序）",
+                                    options=ref_idx_opt,
+                                    index=saved_ri,
+                                    format_func=lambda k: (
+                                        f"{ranked_refs[k].ref_spectrum.source} | {ranked_refs[k].ref_spectrum.accession} "
+                                        f"| CE:{ranked_refs[k].ref_spectrum.collision_energy_str or '?'} "
+                                        f"| Cos:{ranked_refs[k].cosine:.3f} / Ent:{ranked_refs[k].entropy:.3f} "
+                                        f"({ranked_refs[k].matched_peaks}峰)"
+                                    ),
+                                    key=f"ref_sel_{t_idx}_{active_ce}",
+                                )
+                                cur.setdefault("ref_idx_override", {})[active_ce] = chosen_ri
+                                selected_sim = ranked_refs[chosen_ri]
+                            else:
+                                st.info("暂无该化合物的公库标准谱（可点击上方「单独刷新本条目公库」或「打开 mzCloud 速查」）。")
+                        with mc2:
+                            show_dropped = st.checkbox("显示已剔除杂峰", value=True, key=f"show_drop_{t_idx}")
+                        with mc3:
+                            local_theo_replace = st.checkbox(
+                                "替换理论 m/z",
+                                value=cfg.replace_with_theoretical_mz,
+                                key=f"theo_rep_{t_idx}_{active_ce}",
+                            )
+
+                        cleaned_rows, qc_msg, _ = get_cleaned_rows_for_target_ce(
+                            t_idx, active_ce, cfg, override_replace_theo=local_theo_replace
+                        )
+
+                        if "弱信号" in qc_msg or "饱和" in qc_msg:
+                            st.warning(f"SOP 3.4 质控提示：{qc_msg}")
+                        else:
+                            st.caption(f"SOP 3.4 质控：{qc_msg} | 保留入库峰数：**{sum(1 for r in cleaned_rows if r.keep)}** / {len(cleaned_rows)}")
+
+                        mirror_fig = build_mirror_plot_fig(
+                            cleaned_rows=cleaned_rows,
+                            ref_spectrum=selected_sim.ref_spectrum if selected_sim else None,
+                            cosine=selected_sim.cosine if selected_sim else 0.0,
+                            entropy=selected_sim.entropy if selected_sim else 0.0,
+                            show_dropped=show_dropped,
+                            mrm_q3_quant=t.mrm_q3_quant,
+                            mrm_q3_qual=t.mrm_q3_qual,
+                            precursor_mz=t.theoretical_precursor_mz or t.method_precursor_mz,
+                            ce=active_ce,
+                        )
+                        st.plotly_chart(mirror_fig, use_container_width=True)
+
+                    # Section 3: Editable fragment list for manual fine-tuning
+                    st.markdown(f"#### ③ CE {active_ce:g} eV 碎片清单人工微调（勾选/取消后自动重归一化至 10,000,000）")
+                    if cleaned_rows and active_scan is not None:
+                        df_peaks = cleaned_rows_to_dataframe(cleaned_rows)
+                        edited_df = st.data_editor(
+                            df_peaks,
+                            use_container_width=True,
+                            hide_index=True,
+                            disabled=[c for c in df_peaks.columns if c != "入库"],
+                            column_config={
+                                "入库": st.column_config.CheckboxColumn("入库", width="small"),
+                                "实测 m/z": st.column_config.NumberColumn(format="%.4f"),
+                                "理论 m/z": st.column_config.NumberColumn(format="%.4f"),
+                                "导出 m/z": st.column_config.NumberColumn(format="%.4f"),
+                                "相对强度(%)": st.column_config.NumberColumn(format="%.2f%%"),
+                            },
+                            key=f"peak_editor_{t_idx}_{active_ce}_{active_scan.scan_num}_{local_theo_replace}",
+                        )
+
+                        # Detect if user toggled any checkbox
+                        new_keep_flags = edited_df["入库"].tolist()
+                        old_keep_flags = df_peaks["入库"].tolist()
+                        if new_keep_flags != old_keep_flags:
+                            manual_map = cur.setdefault("manual_keep_map", {}).setdefault((active_ce, active_scan.scan_num), {})
+                            for mz_v, keep_v in zip(edited_df["实测 m/z"].tolist(), new_keep_flags):
+                                manual_map[round(float(mz_v), 5)] = bool(keep_v)
+                            st.rerun()
+
+                    # Action bar at bottom
+                    st.divider()
+                    ac1, ac2, ac3, ac4 = st.columns([1.3, 1.6, 1.1, 1.0])
+                    with ac1:
+                        if st.button("✅ 确认本化合物全 CE 入库", type="primary", use_container_width=True):
+                            cur["status"] = "confirmed"
+                            st.rerun()
+                    with ac2:
+                        if st.button("⏭️ 确认并跳至下一个待复核", use_container_width=True):
+                            cur["status"] = "confirmed"
+                            pending_next = [i for i in range(t_idx + 1, len(targets)) if st.session_state["curations"][i]["status"] == "pending"]
+                            if not pending_next:
+                                pending_next = [i for i in range(0, t_idx) if st.session_state["curations"][i]["status"] == "pending"]
+                            if pending_next:
+                                st.session_state["active_target_idx"] = pending_next[0]
+                            st.rerun()
+                    with ac3:
+                        if st.button("🚫 标记跳过 / 需重采", use_container_width=True):
+                            cur["status"] = "skipped"
+                            st.rerun()
+                    with ac4:
+                        if st.button("↩️ 重置为待复核", use_container_width=True):
+                            cur["status"] = "pending"
+                            cur["manual_keep_map"] = {}
+                            cur["scan_overrides"] = {}
+                            st.rerun()
+
+    # ==========================================================
+    # TAB 3: Batch Overview & QC Summary
+    # ==========================================================
+    with tab_overview:
+        if not st.session_state["data_ready"] or not st.session_state["targets"]:
+            st.info("请先完成数据导入与解析。")
+        else:
+            targets = st.session_state["targets"]
+            n_total = len(targets)
+            n_conf = sum(1 for i in range(n_total) if st.session_state["curations"][i]["status"] == "confirmed")
+            n_skip = sum(1 for i in range(n_total) if st.session_state["curations"][i]["status"] == "skipped")
+            n_pend = n_total - n_conf - n_skip
+            n_multi = sum(1 for i in range(n_total) if len(st.session_state["candidates_by_target"].get(i, [])) > 1 or targets[i].is_isomer_group)
+
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("总事件数", n_total)
+            m2.metric("✅ 已确认入库", n_conf)
+            m3.metric("⏳ 待人工复核", n_pend)
+            m4.metric("🚫 已跳过", n_skip)
+            m5.metric("⚠️ 多峰/异构体", n_multi)
+
+            summary_rows = []
+            for idx, t in enumerate(targets):
+                cur = st.session_state["curations"][idx]
+                cands = st.session_state["candidates_by_target"].get(idx, [])
+                scored = st.session_state["scored_peaks_by_target"].get(idx, [])
+                sel_sp = next((s for s in scored if s["peak_id"] == cur.get("selected_peak_id")), scored[0] if scored else None)
+                ce_traces = st.session_state["ce_traces_by_target"].get(idx, {})
+                n_refs = len(st.session_state["ref_spectra_by_target"].get(idx, []))
+
+                summary_rows.append(
+                    {
+                        "事件号": t.event_no,
+                        "审核状态": {"pending": "⏳ 待复核", "confirmed": "✅ 已确认", "skipped": "🚫 跳过"}[cur["status"]],
+                        "原始名称": t.raw_method_name,
+                        "英文名": t.en_name,
+                        "CAS号": t.cas,
+                        "分子式": t.formula,
+                        "理论前体 m/z": round(t.theoretical_precursor_mz, 4) if t.theoretical_precursor_mz else round(t.method_precursor_mz, 4),
+                        "选中RT(min)": round(sel_sp["apex_rt"], 3) if sel_sp else None,
+                        "参考RT(min)": round(t.ref_rt, 3) if t.ref_rt else None,
+                        "候选峰数": len(cands),
+                        "异构体": "是" if t.is_isomer_group else "",
+                        "最大BPI": int(round(sel_sp["max_bpi"])) if sel_sp else 0,
+                        "公库谱数": n_refs,
+                        "最高Cosine": round(sel_sp["best_cosine"], 3) if (sel_sp and n_refs > 0) else None,
+                        "覆盖CE数": len(ce_traces),
+                        "备注": t.notes,
+                    }
+                )
+
+            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True, height=520)
+
+    # ==========================================================
+    # TAB 4: Shimadzu CSV Export & Master Table Maintenance
+    # ==========================================================
+    with tab_export:
+        st.subheader("📦 导出岛津高分辨数据库导入 CSV")
+        if not st.session_state["data_ready"] or not st.session_state["targets"]:
+            st.info("请先完成数据解析。")
+        else:
+            ec1, ec2, ec3 = st.columns([1.4, 1.2, 1.2])
+            with ec1:
+                export_scope = st.radio(
+                    "导出条目范围",
+                    options=["confirmed_only", "all_non_skipped"],
+                    format_func=lambda x: "仅导出「✅ 已确认」条目" if x == "confirmed_only" else "导出全部非跳过条目（含待复核）",
+                    horizontal=True,
+                )
+            with ec2:
+                export_mode = st.radio(
+                    "多 CE 文件组织方式",
+                    options=["merged_csv", "per_ce_csv"],
+                    format_func=lambda x: "合并为一份总 CSV（推荐）" if x == "merged_csv" else "按不同 CE 分别下载",
+                    horizontal=True,
+                )
+            with ec3:
+                export_order = st.selectbox(
+                    "记录排序方式",
+                    options=["by_event_ce", "by_ce_event"],
+                    format_func=lambda x: "按化合物顺序 → CE 升序" if x == "by_event_ce" else "按 CE 升序 → 化合物顺序",
+                )
+
+            # Build ExportRecord list
+            export_records: List[ExportRecord] = []
+            mzml_files: Dict[str, MzMLFileData] = st.session_state["mzml_files"]
+            # Map dominant CE -> MzMLFileData for metadata lookup
+            ce_to_mf: Dict[float, MzMLFileData] = {round(mf.dominant_ce, 2): mf for mf in mzml_files.values()}
+
+            for idx, t in enumerate(st.session_state["targets"]):
+                cur = st.session_state["curations"][idx]
+                if cur["status"] == "skipped":
+                    continue
+                if export_scope == "confirmed_only" and cur["status"] != "confirmed":
+                    continue
+                ce_traces = st.session_state["ce_traces_by_target"].get(idx, {})
+                for ce in sorted(ce_traces.keys()):
+                    rows, _, scan = get_cleaned_rows_for_target_ce(idx, ce, cfg)
+                    kept_peaks = [(r.output_mz, r.norm_intensity_1e7) for r in rows if r.keep and r.norm_intensity_1e7 > 0]
+                    if not kept_peaks or scan is None:
+                        continue
+                    mf = ce_to_mf.get(round(ce, 2))
+                    if mf is None and mzml_files:
+                        mf = next(iter(mzml_files.values()))
+
+                    cat_str = f"{opts['default_type']}, {t.category}" if (opts["default_type"] and t.category) else (t.category or opts["default_type"])
+                    comp_name = format_compound_name(t.en_name, t.raw_method_name, ce, style=opts["name_style"])
+                    prec_out = t.theoretical_precursor_mz if (cfg.replace_with_theoretical_mz and t.theoretical_precursor_mz) else (t.theoretical_precursor_mz or t.method_precursor_mz)
+
+                    export_records.append(
+                        ExportRecord(
+                            cas=t.cas,
+                            compound_name=comp_name,
+                            synonym="",
+                            exact_mass=t.exact_mass,
+                            formula=t.formula,
+                            category_type=cat_str,
+                            url=f"https://pubchem.ncbi.nlm.nih.gov/#query={t.cas or t.en_name}" if (t.cas or t.en_name) else "",
+                            description="",
+                            column=opts["column_name"],
+                            rt_min=scan.rt_min,
+                            chromatogram_desc="",
+                            adduct=t.adduct,
+                            precursor_mz=prec_out,
+                            ms_stage=2,
+                            spectrum_desc="",
+                            ionization=opts["ionization"],
+                            ce=ce,
+                            cid_gas_flow=opts["cid_gas_flow"],
+                            polarity=t.polarity,
+                            instrument=mf.instrument if mf else "LCMS-9050",
+                            data_folder=mf.source_folder if mf else "",
+                            data_filename=mf.source_filename if mf else "",
+                            analyst=opts["analyst"],
+                            analysis_datetime=opts["analysis_dt"],
+                            sample_info=f"CE{int(round(ce))}",
+                            smiles=t.smiles,
+                            inchi=t.inchi,
+                            provider=opts["provider"],
+                            cid_gas_type=opts["cid_gas_type"],
+                            data_desc="",
+                            peaks=kept_peaks,
+                        )
+                    )
+
+            if export_order == "by_ce_event":
+                export_records.sort(key=lambda r: (r.ce, r.compound_name))
+
+            st.info(f"当前满足导出条件的数据库记录数：**{len(export_records)} 条**（独立 CE 记录，未融合）")
+
+            if export_records:
+                if export_mode == "merged_csv":
+                    csv_bytes = build_shimadzu_csv_bytes(
+                        export_records,
+                        include_smiles_inchi=opts["include_smiles"],
+                        trailing_comma=opts["trailing_comma"],
+                    )
+                    st.download_button(
+                        label=f"⬇️ 下载岛津高分辨库总 CSV（共 {len(export_records)} 条）",
+                        data=csv_bytes,
+                        file_name=f"shimadzu_hram_library_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                        mime="text/csv",
+                        type="primary",
+                    )
+                else:
+                    ces_present = sorted({r.ce for r in export_records})
+                    dl_cols = st.columns(min(len(ces_present), 4))
+                    for i, ce_val in enumerate(ces_present):
+                        sub_recs = [r for r in export_records if r.ce == ce_val]
+                        sub_bytes = build_shimadzu_csv_bytes(
+                            sub_recs,
+                            include_smiles_inchi=opts["include_smiles"],
+                            trailing_comma=opts["trailing_comma"],
+                        )
+                        with dl_cols[i % len(dl_cols)]:
+                            st.download_button(
+                                label=f"⬇️ 下载 CE{ce_val:g} CSV ({len(sub_recs)}条)",
+                                data=sub_bytes,
+                                file_name=f"shimadzu_hram_CE{ce_val:g}_{datetime.datetime.now().strftime('%Y%m%d')}.csv",
+                                mime="text/csv",
+                                use_container_width=True,
+                            )
+
+                # Preview exported table (first 15 metadata columns)
+                prev_rows = [
+                    {
+                        "#": i + 1,
+                        "CAS #": r.cas,
+                        "化合物名称": r.compound_name,
+                        "理论分子量": f"{r.exact_mass:.6f}" if r.exact_mass else "",
+                        "分子式": r.formula,
+                        "保留时间": f"{r.rt_min:.3f}",
+                        "前体离子": r.adduct,
+                        "前体 m/z": f"{r.precursor_mz:.6f}",
+                        "碰撞能量": f"{r.ce:.1f}",
+                        "极性": "正" if r.polarity == "+" else "负",
+                        "峰数": len(r.peaks),
+                        "数据文件名": r.data_filename,
+                    }
+                    for i, r in enumerate(export_records)
+                ]
+                st.dataframe(pd.DataFrame(prev_rows), use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("📚 固定标准品总表维护（一键补全 180 条 CAS / SMILES / InChI / InChIKey）")
+        master_df = st.session_state.get("master_df")
+        if master_df is not None:
+            missing_cas = int((master_df["CAS号"].astype(str).str.strip() == "").sum())
+            missing_ik = int((master_df["InChIKey"].astype(str).str.strip() == "").sum())
+            st.caption(f"当前总表共 {len(master_df)} 条 | 缺失 CAS：{missing_cas} 条 | 缺失 InChIKey：{missing_ik} 条")
+
+            mc_1, mc_2 = st.columns([1.2, 1.2])
+            with mc_1:
+                if st.button("🔍 批量联网补全总表所有缺失的 CAS / 结构信息（约需 1-2 分钟）", use_container_width=True):
+                    prog = st.progress(0.0, text="正在通过 PubChem 批量补全总表...")
+                    ok_cnt = 0
+                    for idx_m, row_m in master_df.iterrows():
+                        en = str(row_m.get("英文名", "")).strip()
+                        has_cas = bool(str(row_m.get("CAS号", "")).strip())
+                        has_ik = bool(str(row_m.get("InChIKey", "")).strip())
+                        if en and (not has_cas or not has_ik):
+                            em_val = float(row_m["理论单同位素分子量"]) if pd.notna(row_m.get("理论单同位素分子量")) else None
+                            pc = cached_pubchem(en, em_val)
+                            if pc.cid and pc.mass_verified:
+                                ok_cnt += 1
+                                if pc.cas and not has_cas:
+                                    master_df.at[idx_m, "CAS号"] = pc.cas
+                                if pc.smiles:
+                                    master_df.at[idx_m, "SMILES"] = pc.smiles
+                                if pc.inchi:
+                                    master_df.at[idx_m, "InChI"] = pc.inchi
+                                if pc.inchikey:
+                                    master_df.at[idx_m, "InChIKey"] = pc.inchikey
+                        prog.progress((idx_m + 1) / len(master_df), text=f"已处理 {idx_m+1}/{len(master_df)} ({en})")
+                    prog.empty()
+                    st.session_state["master_df"] = master_df
+                    st.success(f"总表补全完成！本次通过精确质量核验并成功补齐 {ok_cnt} 条记录，请点击右侧下载保存新版总表。")
+
+            with mc_2:
+                out_bio = io.BytesIO()
+                with pd.ExcelWriter(out_bio, engine="openpyxl") as writer:
+                    master_df.to_excel(writer, sheet_name="标准品总表_Master", index=False)
+                st.download_button(
+                    label="💾 下载最新版标准化总表 (.xlsx)",
+                    data=out_bio.getvalue(),
+                    file_name=f"暴露组学标准品总表_补全版_{datetime.datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+
+
+if __name__ == "__main__":
+    main()
