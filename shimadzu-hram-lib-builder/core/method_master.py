@@ -35,6 +35,7 @@ class TargetEvent:
     inchi: str
     inchikey: str
     compound_id: str = ""
+    mol_filename: str = ""
     is_isomer_group: bool = False
     isomer_group_id: str = ""
     master_matched: bool = False
@@ -95,7 +96,7 @@ def load_master_table(file_or_path) -> pd.DataFrame:
     # Ensure expected standard columns exist
     expected_str_cols = [
         "化合物ID", "原始方法表名称", "标准中文名", "英文名", "分类",
-        "极性", "分子式", "默认加合离子", "CAS号", "SMILES", "InChI", "InChIKey",
+        "极性", "分子式", "默认加合离子", "CAS号", "SMILES", "InChI", "InChIKey", "结构式文件名",
     ]
     for c in expected_str_cols:
         if c not in df.columns:
@@ -296,6 +297,7 @@ def align_method_with_master(
                     inchi=str(m_row.get("InChI", "")).strip(),
                     inchikey=str(m_row.get("InChIKey", "")).strip(),
                     compound_id=str(m_row.get("化合物ID", "")).strip(),
+                    mol_filename=str(m_row.get("结构式文件名", "")).strip(),
                     master_matched=True,
                     mass_check_ok=mass_ok,
                     mass_error_mda=err_mda,
