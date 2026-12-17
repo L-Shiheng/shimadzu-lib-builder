@@ -1,7 +1,8 @@
 """Public chemical & MS/MS spectral database connectors:
-- PubChem PUG-REST (CAS, Formula, SMILES, InChI, InChIKey with exact-mass verification)
-- MassBank Europe (MassBank3 REST API using `inchi_key` + IPB Halle mirror fallback)
-- MoNA (MassBank of North America REST API using Spring Filter query syntax, includes HMDB experimental spectra)
+- PubChem PUG-REST (CAS, Formula, SMILES, InChI, InChIKey + 2D V2000 .mol structure files)
+- MassBank Europe (MassBank3 REST API using `inchi_key` + automatic IPB Halle mirror failover)
+- MoNA (MassBank of North America REST API using Spring Filter query syntax + timeout retry)
+- Optional local RDKit / NCI CACTUS fallback for 2D .mol generation from SMILES
 - Local MSP loader (supports MoNA/HMDB/MassBank/GNPS/NIST .msp exports)
 """
 
@@ -11,7 +12,7 @@ import glob
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -21,13 +22,15 @@ import requests
 from core.chemistry import calc_exact_mass, validate_cas_checksum
 
 HEADERS = {
-    "User-Agent": "Shimadzu-HRAM-Library-Builder/1.1 (Academic/Exposomics)",
+    "User-Agent": "Shimadzu-HRAM-Library-Builder/1.2 (Academic/Exposomics)",
     "Accept": "application/json",
 }
 MASSBANK_BASES = [
     "https://massbank.eu/MassBank-api",
     "https://msbi.ipb-halle.de/MassBank-api",
 ]
+# Session-level cooldown for MassBank primary mirror after HTTP 5xx
+_MASSBANK_SKIP_UNTIL: Dict[str, float] = {}
 
 
 @dataclass
@@ -167,13 +170,185 @@ def fetch_pubchem_metadata(
     )
 
 
+# ------------------------------------------------------------------
+# 2D MDL V2000 .mol structure generation (for Shimadzu Library Editor)
+# ------------------------------------------------------------------
+def make_safe_mol_filename(
+    en_name: str = "",
+    cas: str = "",
+    compound_id: str = "",
+    event_no: int = 0,
+    style: str = "en_only",
+) -> str:
+    """
+    Generate a clean, Windows-safe pure-ASCII .mol filename compatible with
+    Shimadzu LabSolutions Insight Library Editor (e.g., Sulfamerazine.mol or 127-79-7_Sulfamerazine.mol).
+    """
+    def _sanitize(s: str) -> str:
+        s = (s or "").strip()
+        # Keep ASCII letters, digits, hyphens, underscores; collapse others
+        s = re.sub(r"[^A-Za-z0-9._-]+", "_", s)
+        s = re.sub(r"_+", "_", s).strip("._-")
+        return s[:64]
+
+    en_s = _sanitize(en_name)
+    cas_s = _sanitize(cas)
+    cid_s = _sanitize(compound_id)
+
+    if style == "cas_en":
+        if cas_s and en_s:
+            stem = f"{cas_s}_{en_s}"
+        elif en_s:
+            stem = en_s
+        elif cas_s:
+            stem = cas_s
+        else:
+            stem = cid_s or f"Compound_Ev{event_no:02d}"
+    else:  # "en_only" (matches Shimadzu SOP Temazepam.mol convention)
+        if en_s:
+            stem = en_s
+        elif cas_s:
+            stem = cas_s
+        else:
+            stem = cid_s or f"Compound_Ev{event_no:02d}"
+
+    return f"{stem}.mol"
+
+
+def clean_sdf_to_v2000_mol(sdf_text: str, title: str = "") -> str:
+    """
+    Convert a PubChem/CACTUS SDF block into a strict MDL Molfile V2000 (.mol)
+    with Windows CRLF line endings, stripping SDF property tags and $$$$.
+    """
+    if not sdf_text or "M  END" not in sdf_text:
+        return ""
+    lines = sdf_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    end_idx = -1
+    for i, ln in enumerate(lines):
+        if ln.strip() == "M  END":
+            end_idx = i
+            break
+    if end_idx < 4:
+        return ""
+    mol_lines = lines[: end_idx + 1]
+
+    # Ensure clean ASCII title on line 1 (LabSolutions Insight parses line 1 as mol title)
+    if title:
+        safe_title = re.sub(r"[^\x20-\x7E]+", "", str(title)).strip()[:78]
+        if safe_title:
+            mol_lines[0] = safe_title
+
+    # Basic validation: line 4 (index 3) should contain V2000 or V3000 counts line
+    if len(mol_lines) < 5 or ("V2000" not in mol_lines[3] and "V3000" not in mol_lines[3]):
+        return ""
+
+    return "\r\n".join(mol_lines) + "\r\n"
+
+
+def _mol_from_rdkit_smiles(smiles: str, title: str = "") -> str:
+    """Optional local RDKit fallback if rdkit is installed in the runtime environment."""
+    if not smiles:
+        return ""
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return ""
+        AllChem.Compute2DCoords(mol)
+        block = Chem.MolToMolBlock(mol)
+        return clean_sdf_to_v2000_mol(block, title=title)
+    except Exception:
+        return ""
+
+
+def fetch_mol_block(
+    inchikey: str = "",
+    en_name: str = "",
+    smiles: str = "",
+    cas: str = "",
+    title: str = "",
+    timeout: float = 12.0,
+) -> Tuple[str, str]:
+    """
+    Retrieve a clean 2D MDL V2000 .mol text block for a compound.
+    Returns (mol_text, source_note). Empty mol_text if all channels fail.
+
+    Priority:
+      1. PubChem 2D SDF by InChIKey -> English name -> CAS -> SMILES
+      2. Local RDKit from SMILES (if installed)
+      3. NCI CACTUS from SMILES / InChIKey / name
+    """
+    mol_headers = {
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept": "chemical/x-mdl-sdfile, text/plain, */*",
+    }
+    mol_title = title or en_name or cas or inchikey
+
+    # 1. PubChem PUG-REST 2D SDF endpoints
+    pubchem_urls: List[Tuple[str, str]] = []
+    ik = (inchikey or "").strip()
+    en = (en_name or "").strip()
+    sm = (smiles or "").strip()
+    cs = (cas or "").strip()
+
+    if ik:
+        pubchem_urls.append(
+            (f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/inchikey/{quote(ik, safe='')}/SDF?record_type=2d", "PubChem(InChIKey)")
+        )
+    if en:
+        pubchem_urls.append(
+            (f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{quote(en, safe='')}/SDF?record_type=2d", "PubChem(Name)")
+        )
+    if cs:
+        pubchem_urls.append(
+            (f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{quote(cs, safe='')}/SDF?record_type=2d", "PubChem(CAS)")
+        )
+    if sm:
+        pubchem_urls.append(
+            (f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/{quote(sm, safe='')}/SDF?record_type=2d", "PubChem(SMILES)")
+        )
+
+    for url, label in pubchem_urls:
+        try:
+            time.sleep(0.21)  # Respect PubChem 5 req/s limit
+            resp = requests.get(url, headers=mol_headers, timeout=timeout)
+            if resp.status_code == 200 and "M  END" in resp.text:
+                cleaned = clean_sdf_to_v2000_mol(resp.text, title=mol_title)
+                if cleaned:
+                    return cleaned, label
+        except Exception:
+            continue
+
+    # 2. Local RDKit fallback (zero-network if rdkit installed)
+    if sm:
+        rd_mol = _mol_from_rdkit_smiles(sm, title=mol_title)
+        if rd_mol:
+            return rd_mol, "RDKit(SMILES)"
+
+    # 3. NCI CACTUS fallback (good for deuterated / SMILES-only molecules)
+    cactus_queries = [q for q in (sm, ik, cs, en) if q]
+    for cq in cactus_queries:
+        try:
+            c_url = f"https://cactus.nci.nih.gov/chemical/structure/{quote(cq, safe='')}/file?format=sdf"
+            resp = requests.get(c_url, headers=mol_headers, timeout=timeout)
+            if resp.status_code == 200 and "M  END" in resp.text:
+                cleaned = clean_sdf_to_v2000_mol(resp.text, title=mol_title)
+                if cleaned:
+                    return cleaned, "CACTUS"
+        except Exception:
+            continue
+
+    return "", "未获取到结构式"
+
+
 def _extract_subtag_map(obj: Any) -> Dict[str, str]:
     """Normalize MassBank3 subtag lists (`[{subtag, value}, ...]`) or dicts into a lowercase dict."""
     out: Dict[str, str] = {}
     if isinstance(obj, dict):
         for k, v in obj.items():
             if isinstance(v, list):
-                # May be nested subtag list or string list
                 if v and isinstance(v[0], dict) and "subtag" in v[0]:
                     for item in v:
                         st = str(item.get("subtag", "")).lower()
@@ -204,7 +379,6 @@ def _parse_massbank_record(
         return None
 
     acc = str(rec.get("accession") or rec.get("id") or "")
-    # Extract mass_spectrometry / acquisition / focused_ion metadata across possible MassBank3 nestings
     ac_block = rec.get("acquisition") or {}
     ms_raw = rec.get("mass_spectrometry") or (ac_block.get("mass_spectrometry") if isinstance(ac_block, dict) else None) or {}
     ms_map = _extract_subtag_map(ms_raw)
@@ -212,7 +386,6 @@ def _parse_massbank_record(
     fi_raw = rec.get("focused_ion") or (rec.get("mass_spectral_data") or {}).get("focused_ion") or {}
     fi_map = _extract_subtag_map(fi_raw)
 
-    # Check MS level & polarity (filter strictly to MS2 & target polarity)
     ms_type = (ms_map.get("ms_type") or str(rec.get("ms_type", "")) or "").upper()
     if ms_type and "MS2" not in ms_type and "MS/MS" not in ms_type and ms_type != "2":
         return None
@@ -225,7 +398,6 @@ def _parse_massbank_record(
     else:
         rec_pol = target_pol
 
-    # Extract peak list across possible MassBank3 structures
     peak_block = rec.get("peak") or rec.get("peaks")
     peaks_list: List[Any] = []
     if isinstance(peak_block, dict):
@@ -310,27 +482,29 @@ def fetch_massbank_spectra(
 ) -> List[ReferenceSpectrum]:
     """
     Query MassBank Europe (MassBank3 REST API) for experimental MS2 spectra.
-    Uses documented `inchi_key` parameter (MassBank3 rejects `inchikey` with HTTP 400).
+    Remembers HTTP 5xx cooldown per mirror for 10 minutes to avoid repeated 503 delays.
     """
     pol_norm = _norm_pol_str(polarity)
     ion_mode = "POSITIVE" if pol_norm == "+" else "NEGATIVE"
 
-    # Build ordered attempts: full inchi_key -> compound_name (on /records direct endpoint first, then /records/search)
     param_attempts: List[Dict[str, str]] = []
     ik = (inchikey or "").strip()
     cname = (compound_name or "").strip()
 
     if ik and len(ik) >= 14:
         param_attempts.append({"inchi_key": ik, "ion_mode": ion_mode, "ms_type": "MS2"})
-        # Also try without ion_mode/ms_type filter in case of strict param validation on older mirror
         param_attempts.append({"inchi_key": ik})
     if cname:
         param_attempts.append({"compound_name": cname, "ion_mode": ion_mode, "ms_type": "MS2"})
 
-    for base_url in MASSBANK_BASES:
+    now = time.time()
+    ordered_bases = [b for b in MASSBANK_BASES if _MASSBANK_SKIP_UNTIL.get(b, 0) <= now]
+    if not ordered_bases:
+        ordered_bases = list(MASSBANK_BASES)
+
+    for base_url in ordered_bases:
         mirror_reachable = True
         for params in param_attempts:
-            # 1) Try /records direct endpoint (returns full JSON records in one round-trip)
             try:
                 r = requests.get(f"{base_url}/records", params=params, headers=HEADERS, timeout=timeout)
                 if r.status_code == 200:
@@ -344,7 +518,6 @@ def fetch_massbank_spectra(
                         parsed: List[ReferenceSpectrum] = []
                         for item in raw_list:
                             if isinstance(item, str):
-                                # Returned accession strings -> fetch individually
                                 r2 = requests.get(f"{base_url}/records/{item}", headers=HEADERS, timeout=timeout)
                                 if r2.status_code == 200:
                                     sp = _parse_massbank_record(r2.json(), pol_norm, ik)
@@ -364,11 +537,13 @@ def fetch_massbank_spectra(
                             return parsed
                 elif r.status_code >= 500:
                     mirror_reachable = False
+                    _MASSBANK_SKIP_UNTIL[base_url] = time.time() + 600.0
                     if diagnostics is not None:
-                        diagnostics.append(f"MassBank({base_url}) HTTP {r.status_code}")
+                        diagnostics.append(f"MassBank({base_url}) HTTP {r.status_code}，已自动切换镜像")
                     break
             except requests.exceptions.RequestException as exc:
                 mirror_reachable = False
+                _MASSBANK_SKIP_UNTIL[base_url] = time.time() + 600.0
                 if diagnostics is not None:
                     diagnostics.append(f"MassBank({base_url}) 连接异常: {type(exc).__name__}")
                 break
@@ -376,7 +551,7 @@ def fetch_massbank_spectra(
                 if diagnostics is not None:
                     diagnostics.append(f"MassBank解析异常: {exc}")
 
-            # 2) Fallback to /records/search -> fetch top accessions
+            # Fallback to /records/search
             try:
                 rs = requests.get(f"{base_url}/records/search", params=params, headers=HEADERS, timeout=timeout)
                 if rs.status_code == 200:
@@ -407,7 +582,6 @@ def fetch_massbank_spectra(
                 pass
 
         if mirror_reachable:
-            # Mirror responded cleanly with 0 hits; no need to hit backup mirror
             break
 
     return []
@@ -417,13 +591,13 @@ def fetch_mona_spectra(
     inchikey: str = "",
     compound_name: str = "",
     polarity: str = "+",
-    timeout: float = 14.0,
+    timeout: float = 22.0,
     max_records: int = 12,
     diagnostics: Optional[List[str]] = None,
 ) -> List[ReferenceSpectrum]:
     """
     Query MoNA (MassBank of North America) REST API using Spring Filter query syntax.
-    MoNA aggregates experimental MS/MS from MassBank, GNPS, HMDB, CASMI, Vaniya/Fiehn, etc.
+    Includes 1 retry on ReadTimeout.
     """
     pol_norm = _norm_pol_str(polarity)
     pol_word = "positive" if pol_norm == "+" else "negative"
@@ -434,7 +608,6 @@ def fetch_mona_spectra(
     ik = (inchikey or "").strip()
     cname = (compound_name or "").strip().replace("'", "").replace('"', "")
 
-    # Spring Filter queries (per MoNA Query Guide: exists(...) with `:` and `~`)
     queries: List[str] = []
     if ik and len(ik) >= 14:
         queries.append(
@@ -454,27 +627,39 @@ def fetch_mona_spectra(
 
     raw_items: List[dict] = []
     for q_str in queries:
-        try:
-            r = requests.get(
-                base_url,
-                params={"query": q_str, "size": max_records, "page": 0},
-                headers=mona_headers,
-                timeout=timeout,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, list) and len(data) > 0:
-                    raw_items = data[:max_records]
+        for attempt in range(2):
+            try:
+                r = requests.get(
+                    base_url,
+                    params={"query": q_str, "size": max_records, "page": 0},
+                    headers=mona_headers,
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, list) and len(data) > 0:
+                        raw_items = data[:max_records]
                     break
-            elif r.status_code >= 400 and diagnostics is not None:
-                diagnostics.append(f"MoNA HTTP {r.status_code}")
-        except requests.exceptions.RequestException as exc:
-            if diagnostics is not None:
-                diagnostics.append(f"MoNA连接异常: {type(exc).__name__}")
+                elif r.status_code >= 400 and diagnostics is not None:
+                    diagnostics.append(f"MoNA HTTP {r.status_code}")
+                    break
+            except requests.exceptions.Timeout:
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                if diagnostics is not None:
+                    diagnostics.append("MoNA连接超时(ReadTimeout)")
+                break
+            except requests.exceptions.RequestException as exc:
+                if diagnostics is not None:
+                    diagnostics.append(f"MoNA连接异常: {type(exc).__name__}")
+                break
+            except Exception as exc:
+                if diagnostics is not None:
+                    diagnostics.append(f"MoNA解析异常: {exc}")
+                break
+        if raw_items:
             break
-        except Exception as exc:
-            if diagnostics is not None:
-                diagnostics.append(f"MoNA解析异常: {exc}")
 
     spectra: List[ReferenceSpectrum] = []
     for item in raw_items:
@@ -605,7 +790,7 @@ def parse_msp_bytes(msp_bytes: bytes, source_label: str = "Local MSP") -> List[R
 
 
 def load_bundled_msp_folder(data_dir: str) -> Tuple[List[ReferenceSpectrum], List[str]]:
-    """Auto-load any .msp files placed in the repository's data/ folder (e.g., HMDB or curated exposomics MSP)."""
+    """Auto-load any .msp files placed in the repository's data/ folder."""
     all_sp: List[ReferenceSpectrum] = []
     loaded_names: List[str] = []
     if not data_dir or not os.path.isdir(data_dir):
