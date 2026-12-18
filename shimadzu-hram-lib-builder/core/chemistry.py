@@ -32,10 +32,13 @@ ADDUCT_DELTAS: Dict[str, Tuple[str, Dict[str, int], float]] = {
     "[M+H]+": ("+", {"H": 1}, PROTON_MASS),
     "[M+NH4]+": ("+", {"N": 1, "H": 4}, MONO_MASS["N"] + 4 * MONO_MASS["H"] - ELECTRON_MASS),
     "[M+Na]+": ("+", {"Na": 1}, MONO_MASS["Na"] - ELECTRON_MASS),
+    "[M+K]+": ("+", {"K": 1}, MONO_MASS["K"] - ELECTRON_MASS),
     "[M]+": ("+", {}, 0.0),  # Formula already represents permanent cation (e.g., C20H28NO+)
     "[M-H2O+H]+": ("+", {"H": -1, "O": -1}, -MONO_MASS["O"] - MONO_MASS["H"] - ELECTRON_MASS),
     "[M-H]-": ("-", {"H": -1}, -PROTON_MASS),
+    "[M+HCOO]-": ("-", {"C": 1, "H": 1, "O": 2}, MONO_MASS["C"] + MONO_MASS["H"] + 2 * MONO_MASS["O"] + ELECTRON_MASS),
     "[M+FA-H]-": ("-", {"C": 1, "H": 1, "O": 2}, MONO_MASS["C"] + MONO_MASS["H"] + 2 * MONO_MASS["O"] + ELECTRON_MASS),
+    "[M+CH3COO]-": ("-", {"C": 2, "H": 3, "O": 2}, 2 * MONO_MASS["C"] + 3 * MONO_MASS["H"] + 2 * MONO_MASS["O"] + ELECTRON_MASS),
     "[M+Cl]-": ("-", {"Cl": 1}, MONO_MASS["Cl"] + ELECTRON_MASS),
     "[M]-": ("-", {}, 0.0),
 }

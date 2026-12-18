@@ -1,8 +1,10 @@
-"""Public chemical & MS/MS spectral database connectors (v1.4):
-- Shared requests.Session connection pooling (faster TLS reuse)
+"""Public chemical & MS/MS spectral database connectors (v3.1):
+- Shared thread-local requests.Session connection pooling (faster TLS reuse)
 - PubChem PUG-REST with exponential-backoff retry (HTTP 429/503/Timeout) + CACTUS CAS fallback
+- Automatic Chinese-to-English chemical name resolver (Embedded Alias -> Chinese Wikipedia -> Wikidata -> Free Translate)
+  guarded by a hard Q-TOF exact-mass verification lock (+/- 10-15 mDa across common adducts)
 - MassBank Europe (MassBank3 REST API with `inchi_key` + IPB Halle automatic failover)
-- MoNA (Spring Filter syntax, optional skip when MassBank already hits to speed up 5x)
+- MoNA (Spring Filter exact syntax, optional skip when MassBank already hits to speed up 5x)
 - 2D MDL V2000 .mol generator (PubChem 2D SDF -> RDKit -> CACTUS)
 - Local/bundled MSP loader
 """
@@ -14,7 +16,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -22,10 +24,10 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
-from core.chemistry import calc_exact_mass, validate_cas_checksum
+from core.chemistry import calc_exact_mass, infer_adduct, validate_cas_checksum
 
 HEADERS = {
-    "User-Agent": "Shimadzu-HRAM-Library-Builder/1.4 (Academic/Exposomics)",
+    "User-Agent": "Shimadzu-HRAM-Library-Builder/3.1 (Academic/Exposomics)",
     "Accept": "application/json",
 }
 MASSBANK_BASES = [
@@ -34,6 +36,7 @@ MASSBANK_BASES = [
 ]
 _MASSBANK_SKIP_UNTIL: Dict[str, float] = {}
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # Thread-local Session for safe connection pooling across worker threads
 _TLS = threading.local()
@@ -65,7 +68,6 @@ def _pubchem_get_with_retry(
     sess = _get_session()
     last_err = ""
     for attempt in range(max_retries):
-        # Gentle spacing (>=0.28s between PubChem calls) to prevent PUGREST.ServerBusy (503)
         with _PUBCHEM_LOCK:
             now = time.time()
             wait = 0.28 - (now - _PUBCHEM_LAST_TS)
@@ -97,6 +99,7 @@ def _pubchem_get_with_retry(
 @dataclass
 class PubChemInfo:
     cid: Optional[int] = None
+    title: str = ""
     formula: str = ""
     exact_mass: Optional[float] = None
     smiles: str = ""
@@ -106,7 +109,20 @@ class PubChemInfo:
     url: str = ""
     mass_verified: bool = False
     status_msg: str = ""
-    transient_error: bool = False  # True if failure was 503/429/Timeout (should NOT be cached!)
+    transient_error: bool = False
+
+
+@dataclass
+class ChineseResolutionResult:
+    matched: bool = False
+    en_name: str = ""
+    adduct: str = ""
+    theoretical_mz: Optional[float] = None
+    error_mda: Optional[float] = None
+    source: str = ""
+    pubchem: Optional[PubChemInfo] = None
+    unverified_candidates: List[str] = field(default_factory=list)
+    status_msg: str = ""
 
 
 @dataclass
@@ -141,6 +157,10 @@ def _norm_pol_str(val: Any) -> str:
     return "+"
 
 
+def contains_chinese(text: str) -> bool:
+    return bool(text and _CHINESE_RE.search(str(text)))
+
+
 def _fetch_cas_from_cactus(identifier: str, timeout: float = 8.0) -> str:
     """Fallback CAS lookup via NCI CACTUS if PubChem synonyms misses or times out."""
     if not identifier or not str(identifier).strip():
@@ -159,24 +179,26 @@ def _fetch_cas_from_cactus(identifier: str, timeout: float = 8.0) -> str:
     return ""
 
 
-def fetch_pubchem_metadata(
-    query_name: str,
+def fetch_pubchem_by_identifier(
+    identifier: str,
+    namespace: str = "name",
     expected_exact_mass: Optional[float] = None,
     mass_tol_da: float = 0.02,
     timeout: float = 12.0,
 ) -> PubChemInfo:
     """
-    Query PubChem PUG-REST by compound name (English preferred) with retry/backoff to retrieve
-    CAS, Formula, SMILES, InChI, InChIKey, and verify exact mass against expected mass.
+    Query PubChem PUG-REST by `name` (English/CAS) or `inchikey` with retry/backoff to retrieve
+    Title, CAS, Formula, SMILES, InChI, InChIKey, and verify exact mass against expected mass.
     """
-    if not query_name or not str(query_name).strip():
-        return PubChemInfo(status_msg="名称为空", transient_error=False)
+    if not identifier or not str(identifier).strip():
+        return PubChemInfo(status_msg="查询词为空", transient_error=False)
 
-    q_raw = str(query_name).strip()
+    q_raw = str(identifier).strip()
     q = quote(q_raw, safe="")
+    ns = namespace if namespace in ("name", "inchikey", "smiles") else "name"
     prop_url = (
-        f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{q}/property/"
-        "MolecularFormula,MonoisotopicMass,ConnectivitySMILES,IsomericSMILES,InChI,InChIKey/JSON"
+        f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/{ns}/{q}/property/"
+        "Title,MolecularFormula,MonoisotopicMass,ConnectivitySMILES,IsomericSMILES,InChI,InChIKey/JSON"
     )
     resp, err_str = _pubchem_get_with_retry(prop_url, timeout=timeout, max_retries=3)
     if resp is None:
@@ -210,6 +232,7 @@ def fetch_pubchem_metadata(
             verified = True
 
     cid = chosen.get("CID")
+    title = str(chosen.get("Title", "") or "").strip()
     formula = str(chosen.get("MolecularFormula", "") or "").strip()
     em = float(chosen["MonoisotopicMass"]) if chosen.get("MonoisotopicMass") is not None else calc_exact_mass(formula)
     smiles = str(
@@ -226,7 +249,7 @@ def fetch_pubchem_metadata(
     cas_transient = False
     if cid:
         syn_url = f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/{cid}/synonyms/JSON"
-        s_resp, s_err = _pubchem_get_with_retry(syn_url, timeout=timeout, max_retries=3)
+        s_resp, _ = _pubchem_get_with_retry(syn_url, timeout=timeout, max_retries=3)
         if s_resp is not None and s_resp.status_code == 200:
             try:
                 info_list = s_resp.json().get("InformationList", {}).get("Information", [])
@@ -242,15 +265,15 @@ def fetch_pubchem_metadata(
         elif s_resp is None or s_resp.status_code in _RETRYABLE_STATUS:
             cas_transient = True
 
-    # Fallback to NCI CACTUS if CAS still empty
     if not cas:
         cas = _fetch_cas_from_cactus(inchikey or q_raw)
 
-    msg = "校验通过" if verified else f"质量偏差警告(PubChem={em:.4f} vs 总表={expected_exact_mass:.4f})"
+    msg = "校验通过" if verified else f"质量偏差警告(PubChem={em:.4f} vs 预期={expected_exact_mass:.4f})"
     if not cas and cas_transient:
         msg += " | CAS接口瞬时限流"
     return PubChemInfo(
         cid=cid,
+        title=title,
         formula=formula,
         exact_mass=em,
         smiles=smiles,
@@ -262,6 +285,437 @@ def fetch_pubchem_metadata(
         status_msg=msg,
         transient_error=(cas_transient and not cas),
     )
+
+
+def fetch_pubchem_metadata(
+    query_name: str,
+    expected_exact_mass: Optional[float] = None,
+    mass_tol_da: float = 0.02,
+    timeout: float = 12.0,
+) -> PubChemInfo:
+    """Backward-compatible wrapper querying PubChem PUG-REST by compound name."""
+    return fetch_pubchem_by_identifier(
+        identifier=query_name,
+        namespace="name",
+        expected_exact_mass=expected_exact_mass,
+        mass_tol_da=mass_tol_da,
+        timeout=timeout,
+    )
+
+
+# ------------------------------------------------------------------
+# Automatic Chinese -> English Chemical Resolver + Exact Mass Lock
+# ------------------------------------------------------------------
+def extract_chinese_query_candidates(raw_name: str, cn_name: str = "") -> Tuple[List[str], List[str]]:
+    """
+    Parse a Shimadzu method compound name (e.g., '邻苯-邻苯二甲酸丁基苄基酯-BBP' or
+    'OP-磷酸三（2-异丙基苯基）酯+H') into ordered:
+      - cn_queries: clean Chinese chemical name strings
+      - ascii_aliases: embedded English names / acronyms (e.g. 'BBP', 'Caffeine')
+    """
+    cn_list: List[str] = []
+    ascii_list: List[str] = []
+
+    def _add_unique(lst: List[str], val: str) -> None:
+        v = (val or "").strip()
+        if v and v not in lst:
+            lst.append(v)
+
+    def _clean_adduct_suffix(s: str) -> str:
+        s = s.strip()
+        s = re.sub(r"(\+H|-H|\+NH4|\+Na|\+K|\+HCOO|-H2O)$", "", s, flags=re.IGNORECASE).strip()
+        s = re.sub(r"[（(](正|负|pos|neg|positive|negative)[)）]$", "", s, flags=re.IGNORECASE).strip()
+        return s
+
+    for seed in (cn_name, raw_name):
+        if not seed:
+            continue
+        s = _clean_adduct_suffix(str(seed))
+        s_norm = s.replace("（", "(").replace("）", ")").strip()
+
+        # Split by '-' to separate category prefix (e.g. '农药-莠去津') or trailing acronym (e.g. '...-BBP')
+        parts = [p.strip() for p in re.split(r"[-—]+", s_norm) if p.strip()]
+        if len(parts) >= 2:
+            # Drop leading category prefix if it's short (e.g., 农药, OP, 磺胺, 邻苯, 兴奋剂, 抗组胺, 沙星, 防晒剂, 激素)
+            core_parts = parts[1:] if len(parts[0]) <= 5 else parts
+            # Check trailing pure-ASCII acronym/name
+            if len(core_parts) >= 2 and not contains_chinese(core_parts[-1]):
+                trail = core_parts[-1]
+                if len(trail) >= 2 and any(ch.isalpha() for ch in trail):
+                    _add_unique(ascii_list, trail)
+                cn_main = "-".join(core_parts[:-1]).strip()
+                if contains_chinese(cn_main):
+                    _add_unique(cn_list, cn_main)
+            joined_core = "-".join(core_parts).strip()
+            if contains_chinese(joined_core):
+                _add_unique(cn_list, joined_core)
+            elif len(joined_core) >= 2 and any(ch.isalpha() for ch in joined_core):
+                _add_unique(ascii_list, joined_core)
+            # Also add individual Chinese segments (length >= 2)
+            for seg in core_parts:
+                if contains_chinese(seg) and len(seg) >= 2:
+                    _add_unique(cn_list, seg)
+                elif not contains_chinese(seg) and len(seg) >= 2 and any(ch.isalpha() for ch in seg):
+                    _add_unique(ascii_list, seg)
+        else:
+            if contains_chinese(s_norm):
+                _add_unique(cn_list, s_norm)
+            elif len(s_norm) >= 2 and any(ch.isalpha() for ch in s_norm):
+                _add_unique(ascii_list, s_norm)
+
+    # Also add simplified-parenthesis variants (some Chinese chemical names omit spaces around parens)
+    extra_cn: List[str] = []
+    for c in cn_list:
+        no_sp = re.sub(r"\s+", "", c)
+        if no_sp != c:
+            extra_cn.append(no_sp)
+    for c in extra_cn:
+        _add_unique(cn_list, c)
+
+    return cn_list, ascii_list
+
+
+def _clean_en_candidate(name: str) -> str:
+    s = str(name or "").strip()
+    # Strip Wikipedia disambiguation suffixes like " (chemical)", " (compound)", " (drug)"
+    s = re.sub(r"\s*\((chemical|compound|drug|medication|herbicide|insecticide|fungicide|pesticide|molecule)\)$", "", s, flags=re.IGNORECASE)
+    s = s.strip(" .;,\"'")
+    return s
+
+
+def _query_zhwiki_en_titles(cn_term: str, timeout: float = 6.0) -> List[str]:
+    """Query Chinese Wikipedia -> English Wikipedia interwiki link (handles simplified/traditional & redirects)."""
+    if not cn_term:
+        return []
+    sess = _get_session()
+    api_url = "https://zh.wikipedia.org/w/api.php"
+    en_titles: List[str] = []
+    try:
+        r = sess.get(
+            api_url,
+            params={
+                "action": "query",
+                "titles": cn_term,
+                "redirects": 1,
+                "converttitles": 1,
+                "prop": "langlinks",
+                "lllang": "en",
+                "format": "json",
+            },
+            headers=HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            pages = r.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                for ll in p.get("langlinks", []) or []:
+                    cand = _clean_en_candidate(ll.get("*", ""))
+                    if cand and cand not in en_titles:
+                        en_titles.append(cand)
+        if en_titles:
+            return en_titles
+
+        # Fallback: quick Wikipedia search for top 2 titles
+        rs = sess.get(
+            api_url,
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": cn_term,
+                "srlimit": 2,
+                "format": "json",
+            },
+            headers=HEADERS,
+            timeout=timeout,
+        )
+        if rs.status_code == 200:
+            hits = rs.json().get("query", {}).get("search", [])
+            titles_found = [h.get("title", "") for h in hits if h.get("title")]
+            if titles_found:
+                r2 = sess.get(
+                    api_url,
+                    params={
+                        "action": "query",
+                        "titles": "|".join(titles_found),
+                        "redirects": 1,
+                        "prop": "langlinks",
+                        "lllang": "en",
+                        "format": "json",
+                    },
+                    headers=HEADERS,
+                    timeout=timeout,
+                )
+                if r2.status_code == 200:
+                    pages2 = r2.json().get("query", {}).get("pages", {})
+                    for p in pages2.values():
+                        for ll in p.get("langlinks", []) or []:
+                            cand = _clean_en_candidate(ll.get("*", ""))
+                            if cand and cand not in en_titles:
+                                en_titles.append(cand)
+    except Exception:
+        pass
+    return en_titles
+
+
+def _query_wikidata_chemical(cn_term: str, timeout: float = 6.0) -> List[Dict[str, str]]:
+    """Query Wikidata in Chinese and extract English label + CAS (P231) + InChIKey (P235)."""
+    if not cn_term:
+        return []
+    sess = _get_session()
+    api_url = "https://www.wikidata.org/w/api.php"
+    results: List[Dict[str, str]] = []
+    try:
+        r = sess.get(
+            api_url,
+            params={
+                "action": "wbsearchentities",
+                "search": cn_term,
+                "language": "zh",
+                "uselang": "zh",
+                "type": "item",
+                "limit": 4,
+                "format": "json",
+            },
+            headers=HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return []
+        qids = [it["id"] for it in r.json().get("search", []) if it.get("id")]
+        if not qids:
+            return []
+
+        r2 = sess.get(
+            api_url,
+            params={
+                "action": "wbgetentities",
+                "ids": "|".join(qids),
+                "props": "labels|claims",
+                "languages": "en",
+                "format": "json",
+            },
+            headers=HEADERS,
+            timeout=timeout,
+        )
+        if r2.status_code != 200:
+            return []
+        entities = r2.json().get("entities", {})
+        for qid in qids:
+            ent = entities.get(qid)
+            if not isinstance(ent, dict):
+                continue
+            en_lbl = _clean_en_candidate((ent.get("labels", {}).get("en") or {}).get("value", ""))
+            claims = ent.get("claims", {}) or {}
+
+            def _first_claim_str(prop_id: str) -> str:
+                arr = claims.get(prop_id) or []
+                for c in arr:
+                    val = (((c.get("mainsnak") or {}).get("datavalue") or {}).get("value"))
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+                return ""
+
+            cas_v = _first_claim_str("P231")
+            ik_v = _first_claim_str("P235")
+            # Prioritize entities that look like actual chemicals (have CAS, InChIKey, or Formula P274)
+            has_chem_prop = bool(cas_v or ik_v or _first_claim_str("P274"))
+            if en_lbl or cas_v or ik_v:
+                results.append(
+                    {
+                        "en_name": en_lbl,
+                        "cas": cas_v if validate_cas_checksum(cas_v) else "",
+                        "inchikey": ik_v,
+                        "is_chem": "1" if has_chem_prop else "0",
+                    }
+                )
+        results.sort(key=lambda d: d["is_chem"], reverse=True)
+    except Exception:
+        pass
+    return results
+
+
+def _translate_zh_to_en_free(cn_term: str, timeout: float = 6.0) -> List[str]:
+    """Free zero-key Chinese->English translation fallback (Google gtx + MyMemory)."""
+    if not cn_term:
+        return []
+    sess = _get_session()
+    out: List[str] = []
+
+    # 1. Google Translate public gtx endpoint (strong on IUPAC/chemical nomenclature)
+    try:
+        r = sess.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "zh-CN", "tl": "en", "dt": "t", "q": cn_term},
+            headers={"User-Agent": HEADERS["User-Agent"]},
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                txt = "".join(seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0])
+                cand = _clean_en_candidate(txt)
+                if cand and not contains_chinese(cand) and cand not in out:
+                    out.append(cand)
+    except Exception:
+        pass
+
+    # 2. MyMemory public translation API fallback
+    if not out:
+        try:
+            r2 = sess.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": cn_term, "langpair": "zh-CN|en"},
+                headers={"User-Agent": HEADERS["User-Agent"]},
+                timeout=timeout,
+            )
+            if r2.status_code == 200:
+                txt2 = (r2.json().get("responseData") or {}).get("translatedText", "")
+                cand2 = _clean_en_candidate(txt2)
+                if cand2 and not contains_chinese(cand2) and cand2 not in out:
+                    out.append(cand2)
+        except Exception:
+            pass
+
+    return out
+
+
+def _verify_pubchem_against_precursor(
+    pc: PubChemInfo,
+    method_precursor_mz: Optional[float],
+    polarity: str,
+    mass_tol_da: float = 0.015,
+) -> Tuple[bool, str, Optional[float], Optional[float]]:
+    """
+    Hard Q-TOF exact-mass verification lock.
+    Returns (verified, inferred_adduct, theoretical_mz, error_mda).
+    """
+    pol_norm = _norm_pol_str(polarity)
+    default_add = "[M+H]+" if pol_norm == "+" else "[M-H]-"
+    if pc.cid is None or not pc.formula:
+        return False, default_add, None, None
+
+    if method_precursor_mz is None or method_precursor_mz <= 0:
+        # No precursor m/z constraint provided
+        em = pc.exact_mass if pc.exact_mass is not None else calc_exact_mass(pc.formula)
+        return True, default_add, em, 0.0
+
+    adduct, theo_mz = infer_adduct(pc.formula, method_precursor_mz, pol_norm, tol_da=mass_tol_da)
+    if theo_mz is not None:
+        diff_da = abs(method_precursor_mz - theo_mz)
+        if diff_da <= mass_tol_da:
+            return True, adduct, theo_mz, (method_precursor_mz - theo_mz) * 1000.0
+
+    # Also allow permanent-ion match [M]+ / [M]- if exact mass matches observed precursor within tol
+    em = pc.exact_mass if pc.exact_mass is not None else calc_exact_mass(pc.formula)
+    if em is not None and abs(method_precursor_mz - em) <= mass_tol_da:
+        perm_add = "[M]+" if pol_norm == "+" else "[M]-"
+        return True, perm_add, em, (method_precursor_mz - em) * 1000.0
+
+    return False, adduct, theo_mz, ((method_precursor_mz - theo_mz) * 1000.0 if theo_mz is not None else None)
+
+
+def resolve_chinese_compound_name(
+    raw_name: str,
+    cn_name: str = "",
+    method_precursor_mz: Optional[float] = None,
+    polarity: str = "+",
+    mass_tol_da: float = 0.015,
+) -> ChineseResolutionResult:
+    """
+    Automatically resolve a Chinese compound name to a verified English chemical name + PubChemInfo:
+      1. Embedded ASCII alias/acronym (e.g., BBP, DEHP)
+      2. Chinese Wikipedia -> English Wikipedia interwiki link
+      3. Wikidata Chinese chemical search (EN label + CAS + InChIKey)
+      4. Free translation fallback (Google gtx / MyMemory)
+    Every candidate MUST pass the Q-TOF exact-mass verification lock (within +/- mass_tol_da)
+    against `method_precursor_mz` to prevent false matches.
+    """
+    cn_queries, ascii_aliases = extract_chinese_query_candidates(raw_name, cn_name)
+    if not cn_queries and not ascii_aliases:
+        return ChineseResolutionResult(matched=False, status_msg="无可解析的中文/英文名称")
+
+    seen_lookups = set()
+    unverified: List[str] = []
+
+    def _try_candidate(
+        identifier: str,
+        namespace: str,
+        preferred_en: str,
+        src_label: str,
+    ) -> Optional[ChineseResolutionResult]:
+        ident = (identifier or "").strip()
+        if not ident:
+            return None
+        key = (namespace, ident.lower())
+        if key in seen_lookups:
+            return None
+        seen_lookups.add(key)
+
+        pc = fetch_pubchem_by_identifier(ident, namespace=namespace, expected_exact_mass=None, timeout=10.0)
+        if pc.cid is None:
+            return None
+        ok, add, theo_mz, err_mda = _verify_pubchem_against_precursor(pc, method_precursor_mz, polarity, mass_tol_da)
+        en_out = preferred_en or pc.title or (ident if namespace == "name" and not validate_cas_checksum(ident) else "")
+        if ok:
+            pc.mass_verified = True
+            return ChineseResolutionResult(
+                matched=True,
+                en_name=en_out or pc.title or ident,
+                adduct=add,
+                theoretical_mz=theo_mz,
+                error_mda=err_mda,
+                source=src_label,
+                pubchem=pc,
+                status_msg=f"中文自动匹配成功({src_label}, {err_mda:+.1f} mDa)" if err_mda is not None else f"中文自动匹配成功({src_label})",
+            )
+        if en_out and en_out not in unverified:
+            unverified.append(en_out)
+        return None
+
+    # Channel 1: Embedded ASCII alias/acronym (zero extra translation calls)
+    for al in ascii_aliases:
+        hit = _try_candidate(al, "name", al, "内嵌英文缩写")
+        if hit:
+            return hit
+
+    # Channel 2: Chinese Wikipedia -> English Wikipedia
+    for cn_q in cn_queries[:2]:
+        for en_t in _query_zhwiki_en_titles(cn_q):
+            hit = _try_candidate(en_t, "name", en_t, "中文维基")
+            if hit:
+                return hit
+
+    # Channel 3: Wikidata chemical entity (InChIKey -> CAS -> English label)
+    for cn_q in cn_queries[:2]:
+        for wd in _query_wikidata_chemical(cn_q):
+            pref_en = wd.get("en_name", "")
+            if wd.get("inchikey"):
+                hit = _try_candidate(wd["inchikey"], "inchikey", pref_en, "Wikidata(InChIKey)")
+                if hit:
+                    return hit
+            if wd.get("cas"):
+                hit = _try_candidate(wd["cas"], "name", pref_en, "Wikidata(CAS)")
+                if hit:
+                    return hit
+            if pref_en:
+                hit = _try_candidate(pref_en, "name", pref_en, "Wikidata")
+                if hit:
+                    return hit
+
+    # Channel 4: Free translation fallback -> PubChem + exact-mass lock
+    for cn_q in cn_queries[:2]:
+        for en_tr in _translate_zh_to_en_free(cn_q):
+            hit = _try_candidate(en_tr, "name", en_tr, "在线翻译")
+            if hit:
+                return hit
+
+    if unverified:
+        return ChineseResolutionResult(
+            matched=False,
+            unverified_candidates=unverified[:3],
+            status_msg=f"中文候选未通过精确质量核验({'/'.join(unverified[:2])})",
+        )
+    return ChineseResolutionResult(matched=False, status_msg="中文名未能自动匹配，请在「① 导入」弹窗补填英文名")
 
 
 # ------------------------------------------------------------------
@@ -655,7 +1109,6 @@ def fetch_mona_spectra(
     ik = (inchikey or "").strip()
     cname = (compound_name or "").strip().replace("'", "").replace('"', "")
 
-    # Exact InChIKey first, exact name second (avoid `~'*'` wildcard scans that trigger MoNA 30s timeouts)
     queries: List[str] = []
     if ik and len(ik) >= 14:
         queries.append(

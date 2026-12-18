@@ -234,12 +234,12 @@ def build_library_bundle_zip(
 
 def build_mol_only_zip(
     mol_files: Dict[str, str],
-    target_folder: str = r"D:\OneDrive - SHIMADZU\MOL",
+    target_folder: str = r"D:\Shimadzu_Library\mol",
     pack_title: str = "暴露组学标准品 .mol 结构式包",
 ) -> bytes:
     """
     Package .mol files flat at ZIP root (for direct extraction into target_folder,
-    e.g., D:\OneDrive - SHIMADZU\MOL without nested subfolders).
+    e.g., D:\Shimadzu_Library\mol without nested subfolders).
     """
     bio = io.BytesIO()
     norm_folder = normalize_windows_folder(target_folder)
@@ -249,7 +249,7 @@ def build_mol_only_zip(
         f"请将本压缩包内的全部 .mol 文件直接解压/复制到工作站固定路径：\r\n"
         f"  {norm_folder}\r\n\r\n"
         "说明：\r\n"
-        "1. 放入后，OneDrive 会自动同步至您的其他工作站电脑。\r\n"
+        "1. 放入后，该目录即为工作站本地固定结构式目录。\r\n"
         "2. 后续日常建库在 Streamlit 中只需单独下载 1 个 .csv 文件并导入\r\n"
         "   LabSolutions Insight，软件会自动从该目录读取二维结构式并内嵌到 .mlb 库中。\r\n"
         f"\r\n本次共包含 .mol 文件：{len(mol_files)} 个。\r\n"
