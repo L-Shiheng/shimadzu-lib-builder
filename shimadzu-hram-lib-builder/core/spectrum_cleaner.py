@@ -512,3 +512,53 @@ def cleaned_rows_to_dataframe(rows: List[CleanedPeakRow]) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(data)
+
+
+_SHORT_TAG_MAP = {
+    "公库+MRM命中": "公库+MRM",
+    "公库+MRM低响应捞回": "★公库+MRM捞回",
+    "公库命中": "公库命中",
+    "公库低响应捞回": "★公库捞回",
+    "MRM子离子命中": "MRM命中",
+    "MRM低响应捞回": "★MRM捞回",
+    "母离子保留": "母离子",
+    "SOP高响应+子式验证": "SOP验证",
+    "SOP高响应": "SOP高响应",
+    "SOP少峰保底补入": "少峰保底",
+    "无合法子式(疑似杂峰)": "杂峰剔除",
+    "低于SOP响应阈值": "低阈值",
+    "超母离子上限": "超母离子",
+    "低绝对底噪": "底噪",
+    "人工勾选入库": "人工勾",
+    "人工取消剔除": "人工剔",
+}
+
+
+def cleaned_rows_to_compact_dataframe(rows: List[CleanedPeakRow]) -> pd.DataFrame:
+    """
+    Convert CleanedPeakRow list to a crisp 6-column DataFrame sized for the 524px
+    bottom-left workstation panel (zero horizontal scrolling on 1920x1200 @ 125%).
+    """
+    data = []
+    for r in rows:
+        if r.is_precursor:
+            src_flag = "母"
+        elif r.pub_matched and r.mrm_matched:
+            src_flag = "★M"
+        elif r.pub_matched:
+            src_flag = "★"
+        elif r.mrm_matched:
+            src_flag = "M"
+        else:
+            src_flag = ""
+        data.append(
+            {
+                "入库": r.keep,
+                "m/z": round(r.output_mz, 4),
+                "强度%": round(r.rel_pct_raw, 1),
+                "库/M": src_flag,
+                "子分子式": r.subformula or "—",
+                "标签": _SHORT_TAG_MAP.get(r.tag, r.tag),
+            }
+        )
+    return pd.DataFrame(data)
