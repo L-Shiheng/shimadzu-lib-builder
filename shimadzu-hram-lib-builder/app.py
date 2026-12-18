@@ -2785,7 +2785,7 @@ def main() -> None:
             <div class="ws-hero">
                 <div class="ws-hero-title">岛津 LC/Q-TOF 高分辨 MS/MS 自动建库工作台</div>
                 <div class="ws-hero-sub">
-                    上传同一混标的多碰撞能量（多 CE）<code>.mzML / .mzML.gz</code> 与 LabSolutions 方法表，一键完成跨针 RT 锚定、PubChem 元数据补全、MassBank/MoNA 镜像对比与岛津 SOP 四层除杂，解析后自动进入单屏四宫格工作台。
+                    上传同一混标的多碰撞能量（多 CE）<code>.mzML / .mzML.gz</code> 与 LabSolutions 方法表，一键完成跨针 RT 锚定、PubChem 元数据补全、MassBank/MoNA 镜像对比，解析后自动进入单屏四宫格工作台。
                 </div>
             </div>
             """,
