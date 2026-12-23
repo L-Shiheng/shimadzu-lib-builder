@@ -1,5 +1,5 @@
 """
-Shimadzu LC/Q-TOF HRAM MS/MS Library Builder v3.1
+Shimadzu LC/Q-TOF HRAM MS/MS Library Builder v3.2
 Desktop-grade Single-Screen Four-Quadrant Workstation (Scheme B, tuned for 1920x1200 @ 125%).
 - Pure callback-driven state transitions (ZERO st.rerun() in the workstation -> mathematically impossible to enter rerun loops)
 - Pixel-locked 34px/36px unified button, popover, link_button, selectbox, and segmented_control alignment
@@ -71,14 +71,14 @@ from core.spectrum_cleaner import (
 )
 
 st.set_page_config(
-    page_title="岛津高分辨 MS/MS 建库工作台 v3.1",
+    page_title="岛津高分辨 MS/MS 建库工作台 v3.2",
     page_icon="🧪",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
-DEFAULT_MOL_FOLDER = r"D:\Shimadzu_Library\mol"
+DEFAULT_MOL_FOLDER = r"C:\LabSolutions\MSLibrary"
 
 
 # ==============================================================================
@@ -499,7 +499,7 @@ def inject_workstation_css(workstation_mode: bool = False) -> None:
             color: #64748B;
             line-height: 1.4;
         }}
-        /* v3.1 Stepper indicator & collapsible 28px guidance banner */
+        /* v3.2 Stepper indicator & collapsible 28px guidance banner */
         .ws-step-chip {{
             display: inline-flex;
             align-items: center;
@@ -781,14 +781,15 @@ def init_state() -> None:
         "opt_auto_cn_to_en": True,
         # Export Metadata Presets
         "exp_name_style": "en_cn_ce",
-        "exp_ionization": "ESI",
+        "exp_ionization": "",
         "exp_cid_gas_flow": "17.0000",
-        "exp_cid_gas_type": "Argon",
+        "exp_cid_gas_type": "",
         "exp_column_name": "",
         "exp_analyst": "System Administrator",
         "exp_analysis_dt": datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
-        "exp_provider": "Shimadzu China Innovation Center",
-        "exp_default_type": "暴露组学",
+        "exp_provider": "",
+        "exp_default_type": "各种天然物质",
+        "exp_append_subcat": False,
         "exp_include_smiles": True,
         "exp_trailing_comma": True,
         "mol_folder_path": DEFAULT_MOL_FOLDER,
@@ -799,7 +800,7 @@ def init_state() -> None:
         if k not in st.session_state:
             st.session_state[k] = v
 
-    # v3.1 Clean Self-Service Mode: Users upload their own local Master Table per session (isolated in RAM).
+    # v3.2 Clean Self-Service Mode: Users upload their own local Master Table per session (isolated in RAM).
     if "bundled_msp_loaded" not in st.session_state:
         b_sps, b_names = cached_bundled_msp(DATA_DIR)
         st.session_state["bundled_msp"] = b_sps
@@ -2058,8 +2059,12 @@ def open_export_dialog() -> None:
                     if not kept_peaks or scan is None:
                         continue
                     mf = ce_to_mf.get(round(ce, 2)) or (next(iter(mzml_files.values())) if mzml_files else None)
-                    def_type = st.session_state["exp_default_type"]
-                    cat_str = f"{def_type}, {t.category}" if (def_type and t.category) else (t.category or def_type)
+                    def_type = str(st.session_state.get("exp_default_type", "各种天然物质") or "").replace(",", "、").strip()
+                    if st.session_state.get("exp_append_subcat", False) and t.category:
+                        sub_cat = str(t.category).replace(",", "、").strip()
+                        cat_str = f"{def_type}-{sub_cat}" if def_type else sub_cat
+                    else:
+                        cat_str = def_type
                     comp_name = format_compound_name(t.en_name, t.raw_method_name, ce, style=st.session_state["exp_name_style"])
                     prec_out = t.theoretical_precursor_mz if (cfg.replace_with_theoretical_mz and t.theoretical_precursor_mz) else (t.theoretical_precursor_mz or t.method_precursor_mz)
 
@@ -2195,15 +2200,16 @@ def open_export_dialog() -> None:
                 }[x],
                 key="_w_exp_name_style",
             )
-            st.session_state["exp_ionization"] = st.text_input("电离方法", value=st.session_state.get("exp_ionization", "ESI"), key="_w_exp_ionization")
+            st.session_state["exp_ionization"] = st.text_input("电离方法（默认留空，与 Insight 导出一致）", value=st.session_state.get("exp_ionization", ""), key="_w_exp_ionization")
             st.session_state["exp_cid_gas_flow"] = st.text_input("碰撞气流量", value=st.session_state.get("exp_cid_gas_flow", "17.0000"), key="_w_exp_cid_gas_flow")
-            st.session_state["exp_cid_gas_type"] = st.text_input("碰撞气类型", value=st.session_state.get("exp_cid_gas_type", "Argon"), key="_w_exp_cid_gas_type")
+            st.session_state["exp_cid_gas_type"] = st.text_input("碰撞气类型（默认留空）", value=st.session_state.get("exp_cid_gas_type", ""), key="_w_exp_cid_gas_type")
             st.session_state["exp_column_name"] = st.text_input("色谱柱", value=st.session_state.get("exp_column_name", ""), key="_w_exp_column_name")
         with p2:
             st.session_state["exp_analyst"] = st.text_input("分析者", value=st.session_state.get("exp_analyst", "System Administrator"), key="_w_exp_analyst")
             st.session_state["exp_analysis_dt"] = st.text_input("分析日期和时间", value=st.session_state.get("exp_analysis_dt", ""), key="_w_exp_analysis_dt")
-            st.session_state["exp_provider"] = st.text_input("提供方", value=st.session_state.get("exp_provider", "Shimadzu China Innovation Center"), key="_w_exp_provider")
-            st.session_state["exp_default_type"] = st.text_input("默认类型 (总表有分类时自动附加)", value=st.session_state.get("exp_default_type", "暴露组学"), key="_w_exp_default_type")
+            st.session_state["exp_provider"] = st.text_input("提供方（默认留空）", value=st.session_state.get("exp_provider", ""), key="_w_exp_provider")
+            st.session_state["exp_default_type"] = st.text_input("默认类型（建议保持「各种天然物质」，禁止含英文逗号）", value=st.session_state.get("exp_default_type", "各种天然物质"), key="_w_exp_default_type")
+            st.session_state["exp_append_subcat"] = st.checkbox("类型后附加总表子分类（用短横线连接，不含逗号）", value=bool(st.session_state.get("exp_append_subcat", False)), key="_w_exp_append_subcat")
             st.session_state["exp_include_smiles"] = st.checkbox("CSV 中写入 SMILES 与 InChI", value=bool(st.session_state.get("exp_include_smiles", True)), key="_w_exp_include_smiles")
             st.session_state["exp_trailing_comma"] = st.checkbox("严格复刻岛津行尾逗号格式", value=bool(st.session_state.get("exp_trailing_comma", True)), key="_w_exp_trailing_comma")
 
@@ -2418,7 +2424,7 @@ def render_top_toolbar() -> None:
             c0, c1, c2, c3, c4, c5 = st.columns([2.25, 1.15, 1.15, 1.15, 1.05, 1.15], vertical_alignment="center")
             with c0:
                 st.markdown(
-                    "<div class='ws-brand'>岛津 HRAM 建库 <span class='ws-pill ws-pill-blue'>v3.1</span></div>",
+                    "<div class='ws-brand'>岛津 HRAM 建库 <span class='ws-pill ws-pill-blue'>v3.2</span></div>",
                     unsafe_allow_html=True,
                 )
             with c1:
@@ -2992,7 +2998,7 @@ def main() -> None:
             <div class="ws-hero">
                 <div class="ws-hero-title">岛津 LC/Q-TOF 高分辨 MS/MS 自动建库工作台</div>
                 <div class="ws-hero-sub">
-                    上传同一混标的多碰撞能量（多 CE）<code>.mzML / .mzML.gz</code> 与 LabSolutions 方法表，一键完成跨针 RT 锚定、PubChem 元数据补全、MassBank/MoNA 镜像对比，解析后自动进入单屏四宫格工作台。
+                    上传同一混标的多碰撞能量（多 CE）<code>.mzML / .mzML.gz</code> 与 LabSolutions 方法表，一键完成跨针 RT 锚定、PubChem 元数据补全、MassBank/MoNA 镜像对比与岛津 SOP 四层除杂，解析后自动进入仿 LabSolutions Insight 单屏四宫格工作台。
                 </div>
             </div>
             """,
