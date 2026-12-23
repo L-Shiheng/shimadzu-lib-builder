@@ -162,7 +162,7 @@ def build_shimadzu_csv_bytes(
             rec.formula or "",
             s_folder,  # 结构式文件夹
             s_file,    # 结构式 (.mol)
-            rec.category_type or "",
+            (rec.category_type or "").replace(",", "、").strip(),
             rec.url or "",
             rec.description or "",
             rec.column or "",
@@ -173,7 +173,7 @@ def build_shimadzu_csv_bytes(
             "",  # 前体离子的质谱ID
             str(rec.ms_stage),
             rec.spectrum_desc or "",
-            rec.ionization or "ESI",
+            rec.ionization or "",
             mass_range,
             f"{rec.ce:.1f}",
             rec.cid_gas_flow or "",
@@ -234,12 +234,12 @@ def build_library_bundle_zip(
 
 def build_mol_only_zip(
     mol_files: Dict[str, str],
-    target_folder: str = r"D:\Shimadzu_Library\mol",
+    target_folder: str = r"C:\LabSolutions\MSLibrary",
     pack_title: str = "暴露组学标准品 .mol 结构式包",
 ) -> bytes:
     """
     Package .mol files flat at ZIP root (for direct extraction into target_folder,
-    e.g., D:\Shimadzu_Library\mol without nested subfolders).
+    e.g., C:\LabSolutions\MSLibrary without nested subfolders).
     """
     bio = io.BytesIO()
     norm_folder = normalize_windows_folder(target_folder)
